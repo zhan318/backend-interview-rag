@@ -35,6 +35,7 @@ _CLEANUP_ORDER = (
     "user_sessions",
     "auth_tokens",
     "message_feedback",
+    "llm_usage",
     "conversations",
     "session_summaries",
     "users",

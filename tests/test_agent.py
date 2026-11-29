@@ -124,3 +124,49 @@ def test_run_stream_streams_incrementally(patched_agent, monkeypatch):
     assert events[-1]["content"] == "第一段。第二段。"
     # 流式成功不允许走非流式回退：chat 只允许出现 1 次（第 1 轮的工具决策调用）
     assert calls == {"chat": 1, "stream": 1}
+
+
+def test_run_records_token_usage(patched_agent, monkeypatch):
+    """run() 应把响应 usage 累计落库（CLI 直调无 user_id 也计入，按 NULL 归组）"""
+    def fake_chat(messages, **kwargs):
+        msg = SimpleNamespace(content="答案", tool_calls=[])
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15, model="deepseek-chat")
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=usage)
+
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    patched_agent.run("你好")
+
+    stats = patched_agent.memory.get_llm_usage_stats(user_id=None)
+    assert stats["total_tokens"] == 15
+    assert stats["llm_calls"] == 1
+
+
+def test_run_stream_records_usage_and_skips_usage_only_chunk(patched_agent, monkeypatch):
+    """流式收尾的 usage-only chunk（choices 为空）不得让循环崩溃，其用量要被累计"""
+    def fake_chat(messages, **kwargs):
+        msg = SimpleNamespace(content="", tool_calls=[])
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15, model="m")
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=usage)
+
+    def fake_chat_stream(messages, **kwargs):
+        yield _StreamChunk("第一段。")
+        # 形态一（DeepSeek/GLM 实测）：usage 附在带 choices 的收尾 chunk 上
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=""), finish_reason="stop")],
+            usage=SimpleNamespace(prompt_tokens=20, completion_tokens=7, total_tokens=27, model="deepseek-chat"),
+        )
+        # 形态二（OpenAI 规范）：独立 usage-only chunk，choices 为空
+        yield SimpleNamespace(
+            choices=[],
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3, model="deepseek-chat"),
+        )
+
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    monkeypatch.setattr(agent_mod, "chat_stream", fake_chat_stream)
+
+    events = list(patched_agent.run_stream("讲一下", user_id=1))
+
+    assert [e["type"] for e in events] == ["token", "done"]  # 两种收尾 chunk 都不产生 token 事件
+    stats = patched_agent.memory.get_llm_usage_stats(user_id=1)
+    assert stats["total_tokens"] == 45  # 决策轮 15 + 27 + 3
+    assert stats["llm_calls"] == 3

@@ -1401,6 +1401,8 @@ function App() {
       { icon: '🎯', label: '面试记录', value: stats?.interview_count, color: 'text-purple-500' },
       { icon: '🧭', label: 'MBTI 测试', value: stats?.mbti_count, color: 'text-teal-500' },
       { icon: '💬', label: '会话数', value: stats?.session_count, color: 'text-amber-500' },
+      { icon: '🪙', label: '累计 Token', value: stats?.usage ? stats.usage.total_tokens.toLocaleString() : undefined, color: 'text-green-500' },
+      { icon: '⚡', label: '今日 Token', value: stats?.usage ? stats.usage.today_tokens.toLocaleString() : undefined, color: 'text-rose-500' },
     ]
     return (
       <div className="relative flex flex-col min-h-dvh overflow-hidden bg-gradient-to-br from-blue-50 via-white to-purple-50 dark:from-gray-900 dark:via-gray-950 dark:to-gray-900">

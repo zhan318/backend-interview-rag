@@ -671,6 +671,9 @@ class TestDashboard:
         assert body["session_count"] >= 1
         assert body["mbti_count"] == 0
         assert body["notes_count"] == 0
+        # token 用量聚合（无 LLM 调用时为 0，字段必须在）
+        assert body["usage"]["total_tokens"] == 0
+        assert body["usage"]["today_calls"] == 0
 
 
 class TestGithubOAuth:

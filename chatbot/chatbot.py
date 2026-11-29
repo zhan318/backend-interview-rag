@@ -194,6 +194,8 @@ class DeepSeekAdapter(BaseLLM):
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice
+        # 收尾 chunk 带 usage（choices 为空）：token 用量采集的数据源
+        kwargs["stream_options"] = {"include_usage": True}
         return self.client.chat.completions.create(**self._apply_thinking(kwargs))
 
     async def achat(self, messages, tools=None, tool_choice="auto"):
@@ -208,6 +210,8 @@ class DeepSeekAdapter(BaseLLM):
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice
+        # 收尾 chunk 带 usage（choices 为空）：token 用量采集的数据源
+        kwargs["stream_options"] = {"include_usage": True}
         return await self.aclient.chat.completions.create(**self._apply_thinking(kwargs))
 
 
@@ -238,6 +242,8 @@ class OpenAICompatibleAdapter(BaseLLM):
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice
+        # 收尾 chunk 带 usage（choices 为空）：token 用量采集的数据源
+        kwargs["stream_options"] = {"include_usage": True}
         return self.client.chat.completions.create(**self._apply_thinking(kwargs))
 
     async def achat(self, messages, tools=None, tool_choice="auto"):
@@ -252,6 +258,8 @@ class OpenAICompatibleAdapter(BaseLLM):
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice
+        # 收尾 chunk 带 usage（choices 为空）：token 用量采集的数据源
+        kwargs["stream_options"] = {"include_usage": True}
         return await self.aclient.chat.completions.create(**self._apply_thinking(kwargs))
 
 

@@ -152,6 +152,25 @@ class Memory:
                     FOREIGN KEY (user_id) REFERENCES users(id)
                 )
             """)
+            # LLM token 用量表（成本可观测；CLI 直调无用户时 user_id 为 NULL。
+            # 一轮对话一行，calls 记录该轮的 LLM 调用次数——ReAct 多轮工具循环一次对话可能多次调用）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS llm_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    provider TEXT DEFAULT '',
+                    model TEXT DEFAULT '',
+                    prompt_tokens INTEGER DEFAULT 0,
+                    completion_tokens INTEGER DEFAULT 0,
+                    total_tokens INTEGER DEFAULT 0,
+                    calls INTEGER DEFAULT 1,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            with suppress(sqlite3.OperationalError):
+                cursor.execute("ALTER TABLE llm_usage ADD COLUMN calls INTEGER DEFAULT 1")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_user ON llm_usage (user_id)")
             conn.commit()
 
     def save_message(self, session_id: str, role: str, content: str):
@@ -282,6 +301,52 @@ class Memory:
                 (session_id,),
             )
             return {r[0]: r[1] for r in cursor.fetchall()}
+
+    # ========== LLM token 用量（成本可观测） ==========
+
+    def save_llm_usage(self, session_id: str, provider: str, model: str,
+                       prompt_tokens: int, completion_tokens: int,
+                       user_id: int | None = None, calls: int = 1):
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO llm_usage (user_id, session_id, provider, model,"
+                " prompt_tokens, completion_tokens, total_tokens, calls)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (user_id, session_id, provider, model,
+                 int(prompt_tokens), int(completion_tokens),
+                 int(prompt_tokens) + int(completion_tokens), int(calls)),
+            )
+            conn.commit()
+
+    def get_llm_usage_stats(self, user_id: int | None = None) -> dict:
+        """聚合 token 用量。user_id 用 IS 匹配：传 None 统计 CLI 直调（user_id 为 NULL）的记录。
+
+        Returns:
+            {"prompt_tokens", "completion_tokens", "total_tokens", "llm_calls",
+             "today_tokens", "today_calls"}（today 按 localtime 归日；calls 为 LLM 调用次数，
+            一轮 ReAct 多工具对话可能多次调用）
+        """
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),"
+                " COALESCE(SUM(total_tokens), 0), COALESCE(SUM(calls), 0)"
+                " FROM llm_usage WHERE user_id IS ?",
+                (user_id,),
+            )
+            p, c, t, n = cursor.fetchone()
+            cursor.execute(
+                "SELECT COALESCE(SUM(total_tokens), 0), COALESCE(SUM(calls), 0)"
+                " FROM llm_usage WHERE user_id IS ?"
+                " AND date(created_at, 'localtime') = date('now', 'localtime')",
+                (user_id,),
+            )
+            today_t, today_n = cursor.fetchone()
+        return {
+            "prompt_tokens": p, "completion_tokens": c,
+            "total_tokens": t, "llm_calls": n,
+            "today_tokens": today_t, "today_calls": today_n,
+        }
 
     def get_session_summary(self, session_id: str) -> dict | None:
         """获取会话摘要，返回 {"summary": str, "compressed_until_id": int} 或 None"""

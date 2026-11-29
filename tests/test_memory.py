@@ -149,3 +149,26 @@ def test_message_feedback_rejects_user_role(memory):
     with memory._connect() as conn:
         mid = conn.execute("SELECT MAX(id) FROM conversations").fetchone()[0]
     assert memory.save_message_feedback(1, "s1", mid, "up") is False
+
+
+# ── LLM token 用量 ──
+
+def test_llm_usage_stats_aggregate_per_user(memory):
+    memory.save_llm_usage("s1", "deepseek", "deepseek-chat", 10, 5, user_id=1)
+    memory.save_llm_usage("s1", "glm", "glm-4.5-air", 20, 8, user_id=1)
+    memory.save_llm_usage("s2", "glm", "glm-4.5-air", 100, 50, user_id=2)  # 其他用户不计入
+
+    stats = memory.get_llm_usage_stats(user_id=1)
+    assert stats["prompt_tokens"] == 30
+    assert stats["completion_tokens"] == 13
+    assert stats["total_tokens"] == 43
+    assert stats["llm_calls"] == 2
+    assert stats["today_tokens"] == 43  # 刚插入的记录都算今天
+
+
+def test_llm_usage_stats_includes_null_user(memory):
+    """CLI 直调（无 user_id）的记录用 None 查询可见（IS 匹配 NULL）"""
+    memory.save_llm_usage("cli", "deepseek", "deepseek-chat", 7, 3, user_id=None)
+    stats = memory.get_llm_usage_stats(user_id=None)
+    assert stats["total_tokens"] == 10
+    assert stats["llm_calls"] == 1

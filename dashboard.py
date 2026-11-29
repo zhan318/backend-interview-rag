@@ -48,4 +48,5 @@ def get_stats(memory, user_id: int) -> dict:
         "mbti_count": mbti_count,
         "session_count": len(sessions),
         "mbti_history": mbti_history,
+        "usage": memory.get_llm_usage_stats(user_id),
     }

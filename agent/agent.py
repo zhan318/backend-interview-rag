@@ -192,6 +192,63 @@ class Agent:
         finally:
             self._pending_db_writes = []
 
+    # ── token 用量采集（成本可观测） ──
+
+    def _begin_turn_usage(self, model_provider: str, model_name: str, user_id):
+        """每个执行通道入口调用：初始化本轮用量累积器。"""
+        self._turn_usage = {
+            "session_id": self.session_id,
+            "user_id": user_id,
+            "provider": model_provider,
+            "model_hint": model_name or "",
+            "prompt": 0,
+            "completion": 0,
+            "calls": 0,
+            "model": "",
+        }
+
+    def _record_usage(self, response, model_provider: str, model_name: str):
+        """从 LLM 响应/流式 chunk 中提取 usage 并累加到本轮统计。
+
+        兼容两类对象：非流式响应（usage 恒有）与流式 chunk（仅收尾 chunk 带
+        usage，且 choices 为空——chatbot 层已开 stream_options.include_usage）。
+        测试替身/厂商缺 usage 字段时静默跳过。
+        """
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        u = getattr(self, "_turn_usage", None)
+        if u is None:
+            return
+        try:
+            u["prompt"] += int(getattr(usage, "prompt_tokens", 0) or 0)
+            u["completion"] += int(getattr(usage, "completion_tokens", 0) or 0)
+            u["calls"] += 1
+            actual_model = getattr(usage, "model", "") or ""
+            if actual_model:
+                u["model"] = actual_model  # 响应携带的实际型号优先于请求参数
+        except Exception as e:
+            logger.debug("usage 解析失败: %s", e)
+
+    def _flush_usage(self):
+        """本轮 token 用量落库（与 flush_messages 同时机；无 LLM 调用时跳过）。"""
+        u = getattr(self, "_turn_usage", None)
+        if not u or u.get("calls", 0) <= 0:
+            return
+        try:
+            self.memory.save_llm_usage(
+                session_id=u["session_id"],
+                user_id=u.get("user_id"),
+                provider=u.get("provider", ""),
+                model=u.get("model") or u.get("model_hint") or "",
+                prompt_tokens=u["prompt"],
+                completion_tokens=u["completion"],
+                calls=u["calls"],
+            )
+        except Exception as e:
+            logger.warning("token 用量落库失败: %s", e)
+        self._turn_usage = None
+
     # ── 核心执行 ──
 
     def _execute_tool(self, tool_call) -> str:
@@ -311,11 +368,13 @@ class Agent:
         logger.info("用户输入: %s", message)
         self.add_user_message(message)
 
+        self._begin_turn_usage(model_provider, model_name, user_id)
         try:
             return self._run_impl(message, model_provider, user_key, mode, thinking, model_name)
         finally:
             # 本轮消息统一落库（单事务，减少写放大）
             self.flush_messages()
+            self._flush_usage()
 
     def _run_impl(self, message, model_provider, user_key, mode, thinking, model_name):
         """run() 的实际逻辑体（由 run 包裹 flush）"""
@@ -379,6 +438,7 @@ class Agent:
                 thinking=thinking,
                 model_name=model_name,
                 )
+            self._record_usage(response, model_provider, model_name)
             choice = response.choices[0]
             finish_reason = choice.finish_reason
 
@@ -432,6 +492,7 @@ class Agent:
             thinking=thinking,
             model_name=model_name,
             )
+        self._record_usage(final_response, model_provider, model_name)
         final_answer = strip_think(final_response.choices[0].message.content or "")
         self.add_assistant_message(final_answer)
         return final_answer
@@ -454,11 +515,13 @@ class Agent:
         logger.info("用户输入: %s", message)
         self.add_user_message(message)
 
+        self._begin_turn_usage(model_provider, model_name, user_id)
         try:
             return await self._arun_impl(message, model_provider, user_key, mode, thinking, model_name)
         finally:
             # 本轮消息统一落库（单事务，减少写放大）
             self.flush_messages()
+            self._flush_usage()
 
     async def _arun_impl(self, message, model_provider, user_key, mode, thinking, model_name):
         """arun() 的实际逻辑体（由 arun 包裹 flush）"""
@@ -520,6 +583,7 @@ class Agent:
                 thinking=thinking,
                 model_name=model_name,
                 )
+            self._record_usage(response, model_provider, model_name)
             choice = response.choices[0]
             finish_reason = choice.finish_reason
 
@@ -576,6 +640,7 @@ class Agent:
             thinking=thinking,
             model_name=model_name,
             )
+        self._record_usage(final_response, model_provider, model_name)
         final_answer = strip_think(final_response.choices[0].message.content or "")
         self.add_assistant_message(final_answer)
         return final_answer
@@ -597,10 +662,12 @@ class Agent:
         self.add_user_message(message)
 
         # 外层包装：生成器耗尽或关闭时统一 flush（确保消息落库）
+        self._begin_turn_usage(model_provider, model_name, user_id)
         try:
             yield from self._run_stream_impl(message, model_provider, user_key, mode, thinking, model_name)
         finally:
             self.flush_messages()
+            self._flush_usage()
 
     def _run_stream_impl(self, message, model_provider, user_key, mode, thinking, model_name):
         """run_stream() 的实际生成器（由 run_stream 包裹 flush）"""
@@ -662,12 +729,13 @@ class Agent:
                 thinking=thinking,
                 model_name=model_name,
                 )
+            self._record_usage(response, model_provider, model_name)
             choice = response.choices[0]
             finish_reason = choice.finish_reason
 
             if finish_reason != "tool_calls":
                 # ── 最终回答：流式输出 ──
-                collected = ""  # 与 _arun_stream_impl 对齐：先初始化再累加，否则 NameError 会被下方 except 吞掉、静默降级为非流式
+                collected = ""
                 try:
                     stream = chat_stream(
                         self.messages,
@@ -680,6 +748,11 @@ class Agent:
                         )
                     tf = ThinkFilter()
                     for chunk in stream:
+                        # usage 位置不统一：OpenAI 规范在独立收尾 chunk（choices 为空），
+                        # DeepSeek/GLM 实测附在带 choices 的最后一个 chunk 上——每个 chunk 都探测
+                        self._record_usage(chunk, model_provider, model_name)
+                        if not getattr(chunk, "choices", None):
+                            continue
                         delta = chunk.choices[0].delta.content or ""
                         if delta:
                             visible = tf.feed(delta)
@@ -703,6 +776,7 @@ class Agent:
                             thinking=thinking,
                             model_name=model_name,
                             )
+                        self._record_usage(fallback, model_provider, model_name)
                         collected = strip_think(fallback.choices[0].message.content or "")
                         if collected:
                             yield {"type": "token", "content": collected}
@@ -733,6 +807,7 @@ class Agent:
                             thinking=thinking,
                             model_name=model_name,
                             )
+                        self._record_usage(fallback, model_provider, model_name)
                         collected = strip_think(fallback.choices[0].message.content or "")
                     except Exception as e2:
                         collected = f"（抱歉，处理您的问题时出错了：{e2}）"
@@ -781,6 +856,7 @@ class Agent:
             thinking=thinking,
             model_name=model_name,
             )
+        self._record_usage(final_response, model_provider, model_name)
         final_answer = strip_think(final_response.choices[0].message.content or "")
         self.add_assistant_message(final_answer)
         yield {"type": "done", "content": final_answer}
@@ -807,11 +883,13 @@ class Agent:
         self.add_user_message(message)
 
         # 外层包装：异步生成器耗尽或关闭时统一 flush（确保消息落库）
+        self._begin_turn_usage(model_provider, model_name, user_id)
         try:
             async for event in self._arun_stream_impl(message, model_provider, user_key, mode, thinking, model_name):
                 yield event
         finally:
             self.flush_messages()
+            self._flush_usage()
 
     async def _arun_stream_impl(self, message, model_provider, user_key, mode, thinking, model_name):
         """arun_stream() 的实际异步生成器（由 arun_stream 包裹 flush）"""
@@ -874,6 +952,7 @@ class Agent:
                 thinking=thinking,
                 model_name=model_name,
                 )
+            self._record_usage(response, model_provider, model_name)
             choice = response.choices[0]
             finish_reason = choice.finish_reason
 
@@ -892,6 +971,11 @@ class Agent:
                         )
                     tf = ThinkFilter()
                     async for chunk in stream:
+                        # usage 位置不统一：OpenAI 规范在独立收尾 chunk（choices 为空），
+                        # DeepSeek/GLM 实测附在带 choices 的最后一个 chunk 上——每个 chunk 都探测
+                        self._record_usage(chunk, model_provider, model_name)
+                        if not getattr(chunk, "choices", None):
+                            continue
                         delta = chunk.choices[0].delta.content or ""
                         if delta:
                             visible = tf.feed(delta)
@@ -915,6 +999,7 @@ class Agent:
                             thinking=thinking,
                             model_name=model_name,
                             )
+                        self._record_usage(fallback, model_provider, model_name)
                         collected = strip_think(fallback.choices[0].message.content or "")
                         if collected:
                             yield {"type": "token", "content": collected}
@@ -946,6 +1031,7 @@ class Agent:
                             thinking=thinking,
                             model_name=model_name,
                             )
+                        self._record_usage(fallback, model_provider, model_name)
                         collected = strip_think(fallback.choices[0].message.content or "")
                     except Exception as e2:
                         collected = f"（抱歉，处理您的问题时出错了：{e2}）"
@@ -996,6 +1082,7 @@ class Agent:
             thinking=thinking,
             model_name=model_name,
             )
+        self._record_usage(final_response, model_provider, model_name)
         final_answer = strip_think(final_response.choices[0].message.content or "")
         self.add_assistant_message(final_answer)
         yield {"type": "done", "content": final_answer}
