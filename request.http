@@ -2,7 +2,8 @@
 # 后端面经 RAG Agent API 调试脚本（PyCharm HTTP Client）
 # 用法：用 PyCharm 打开本文件，点击每个请求左侧的绿色 ▶ 按钮即可发送
 # 前提：后端已在运行（python api.py，默认 http://localhost:8000）
-# 注意：知识库接口无需登录；/chat、/user/* 需要登录后带 Bearer token
+# 注意：除注册/登录与健康检查外全部需要登录 —— 先执行下方「登录」请求拿到
+# auth_token（PyCharm 会存入全局变量持久保留），之后所有请求都能直接复用
 # ============================================================
 
 @host = http://localhost:8000
@@ -13,12 +14,14 @@
 ### 重要：每次往 docs/ 加新文件，都要点这一下，新内容才会被搜到
 ### ─────────────────────────────────────────────
 POST {{host}}/knowledge/index
+Authorization: Bearer {{auth_token}}
 
 ### ─────────────────────────────────────────────
 ### 知识库：查询（基于知识库内容回答问题）
 ### ─────────────────────────────────────────────
 POST {{host}}/knowledge/query
 Content-Type: application/json
+Authorization: Bearer {{auth_token}}
 
 {
   "question": "你的部署步骤是什么？"
@@ -31,6 +34,7 @@ Content-Type: application/json
 ### ─────────────────────────────────────────────
 POST {{host}}/knowledge/upload
 Content-Type: multipart/form-data; boundary=----WebKitFormBoundary
+Authorization: Bearer {{auth_token}}
 
 ------WebKitFormBoundary
 Content-Disposition: form-data; name="file"; filename="doc.pdf"

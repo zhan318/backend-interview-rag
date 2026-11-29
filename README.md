@@ -367,6 +367,8 @@ DEEPSEEK_API_KEY=sk-xxx
 # GITHUB_API_BASE=https://api.github.com
 # WEIBO_HOT_URL=https://weibo.com/ajax/side/hotSearch
 # BAIDU_HOT_URL=https://top.baidu.com/api/board?tab=realtime
+# WEB_SEARCH_URL=https://html.duckduckgo.com/html/   # 大陆网络直连 DuckDuckGo 不可达：
+#                                                   # 可换自建反代地址，或给服务进程设 HTTPS_PROXY 走代理
 ```
 
 默认 Embedding 使用本地中文模型 `BAAI/bge-small-zh-v1.5`（512 维，离线、零成本、CPU 可跑）。`KNOWLEDGE_EMBEDDING` 走白名单校验：只接受 `sentence-transformers`（推荐）与 `default`（ChromaDB 内置英文模型，中文检索几乎失效），其他值**启动即报错**，不会静默回退。DeepSeek 官方不提供 embedding 接口。
