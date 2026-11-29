@@ -15,6 +15,8 @@
 外部依赖一律使用 `tests/fakes.py` 的替身：不联网、不加载模型。
 """
 
+from pathlib import Path
+
 from fakes import FakeAgent, FakeVectorStore, fake_llm_chat
 
 import api
@@ -217,16 +219,66 @@ class TestChat:
         monkeypatch.setattr(api, "_is_default_label", lambda label: False)
         monkeypatch.setattr("chatbot.chatbot.chat", fake_llm_chat)
 
+        sid = client.post("/user/sessions", headers=user["headers"]).json()["session_id"]
         resp = client.post(
             "/chat",
-            json={"message": "在吗", "session_id": "s-chat", "model_provider": "deepseek"},
+            json={"message": "在吗", "session_id": sid, "model_provider": "deepseek"},
             headers=user["headers"],
         )
         assert resp.status_code == 200
         assert resp.json()["reply"] == "收到:在吗"
-        assert resp.json()["session_id"] == "s-chat"
+        assert resp.json()["session_id"] == sid
         # 路由必须把当前用户身份透传给 Agent（多用户隔离的前提）
         assert fake.calls[0]["user_id"] == user["id"]
+
+    def test_chat_without_session_id_uses_user_default(self, client, user, monkeypatch):
+        """不传 session_id 时解析为当前用户的默认会话，而不是共享的固定字符串。"""
+        fake = FakeAgent(reply="好")
+        monkeypatch.setattr(api, "get_agent", lambda session_id: fake)
+        monkeypatch.setattr(api, "_is_default_label", lambda label: False)
+        monkeypatch.setattr("chatbot.chatbot.chat", fake_llm_chat)
+
+        default_sid = client.post(
+            "/auth/login", json={"username": "alice", "password": "pass123456"}
+        ).json()["session_id"]
+        resp = client.post("/chat", json={"message": "你好"}, headers=user["headers"])
+        assert resp.status_code == 200
+        assert resp.json()["session_id"] == default_sid
+
+    def test_chat_rejects_foreign_session(self, client, user, register_user, monkeypatch):
+        """越权：B 用户拿 A 的 session_id 聊天必须 404，且不得写入 A 的历史。
+
+        此前 /chat 不校验归属：B 能向 A 的会话写消息，Agent 重建上下文还会
+        把 A 的历史/摘要带进 B 的回答（跨用户读写泄露）。
+        """
+        fake = FakeAgent(reply="收到")
+        monkeypatch.setattr(api, "get_agent", lambda session_id: fake)
+        bob = register_user("bob")
+
+        sid = client.post("/user/sessions", headers=user["headers"]).json()["session_id"]
+        resp = client.post("/chat", json={"message": "越权写入", "session_id": sid},
+                           headers=bob["headers"])
+        assert resp.status_code == 404
+
+        # A 的会话没有被写入任何消息，Agent 从未被调用
+        msgs = client.get(f"/user/sessions/{sid}/messages", headers=user["headers"])
+        assert msgs.status_code == 200
+        assert msgs.json()["messages"] == []
+        assert fake.calls == []
+
+    def test_chat_rejects_unknown_session(self, client, user):
+        """不存在的 session_id 一律 404，不允许 chat 侧悄悄创建孤儿会话。"""
+        resp = client.post("/chat", json={"message": "hi", "session_id": "no-such-session"},
+                           headers=user["headers"])
+        assert resp.status_code == 404
+
+    def test_chat_rejects_blank_message(self, client, user):
+        """空/纯空白消息 422，不再放行到 Agent 链路变成 500 + 上游报错透传。"""
+        sid = client.post("/user/sessions", headers=user["headers"]).json()["session_id"]
+        for bad in ("", "   "):
+            resp = client.post("/chat", json={"message": bad, "session_id": sid},
+                               headers=user["headers"])
+            assert resp.status_code == 422, f"message={bad!r} 应被 422 拒绝"
 
     def test_chat_wraps_agent_failure_as_500(self, client, user, monkeypatch):
         fake = FakeAgent()
@@ -237,6 +289,8 @@ class TestChat:
         resp = client.post("/chat", json={"message": "在吗"}, headers=user["headers"])
         assert resp.status_code == 500
         assert "Agent 处理失败" in resp.json()["error"]["message"]
+        # 通用异常不回显内部细节（模拟的 RuntimeError 原文不得出现在响应里）
+        assert "模拟 Agent 故障" not in resp.json()["error"]["message"]
 
     def test_chat_stream_emits_sse_events(self, client, user, monkeypatch):
         fake = FakeAgent(reply="流")
@@ -256,26 +310,38 @@ class TestChat:
 
 
 class TestKnowledge:
-    def test_query_returns_pipeline_answer(self, client, monkeypatch):
+    def test_knowledge_endpoints_require_auth(self, client):
+        """知识库 / Obsidian 接口不能匿名访问（曾漏挂登录依赖：任何人可上传与触发索引）"""
+        assert client.post("/knowledge/query", json={"question": "x"}).status_code == 401
+        assert client.post("/knowledge/index").status_code == 401
+        assert client.post("/knowledge/upload", files={"file": ("a.md", b"x")}).status_code == 401
+        assert client.post("/obsidian/index").status_code == 401
+        assert client.get("/obsidian/status").status_code == 401
+
+    def test_query_returns_pipeline_answer(self, client, user, monkeypatch):
         monkeypatch.setattr(api, "rag_query", lambda question: f"基于笔记回答:{question}")
-        resp = client.post("/knowledge/query", json={"question": "RRF 怎么融合"})
+        resp = client.post("/knowledge/query", json={"question": "RRF 怎么融合"}, headers=user["headers"])
         assert resp.status_code == 200
         assert resp.json()["answer"] == "基于笔记回答:RRF 怎么融合"
 
-    def test_index_returns_chunk_count(self, client, monkeypatch):
+    def test_index_returns_chunk_count(self, client, user, monkeypatch):
         monkeypatch.setattr(api, "index_documents", lambda: 42)
-        resp = client.post("/knowledge/index")
+        resp = client.post("/knowledge/index", headers=user["headers"])
         assert resp.status_code == 200
         assert resp.json()["indexed_chunks"] == 42
 
-    def test_upload_rejects_unsupported_extension(self, client):
-        resp = client.post("/knowledge/upload", files={"file": ("evil.exe", b"MZ")})
+    def test_upload_dir_matches_configured_docs_dir(self):
+        """上传目录必须与索引器同源（KNOWLEDGE_DOCS_DIR），否则会出现「上传成功但索引不到」。"""
+        assert Path(api.kb_config.DOCS_DIR) == api.UPLOAD_DIR
+
+    def test_upload_rejects_unsupported_extension(self, client, user):
+        resp = client.post("/knowledge/upload", files={"file": ("evil.exe", b"MZ")}, headers=user["headers"])
         assert resp.status_code == 400
         assert "不支持的文件格式" in resp.json()["error"]["message"]
 
-    def test_upload_writes_file_to_upload_dir(self, client, monkeypatch, tmp_path):
+    def test_upload_writes_file_to_upload_dir(self, client, user, monkeypatch, tmp_path):
         monkeypatch.setattr(api, "UPLOAD_DIR", tmp_path)
-        resp = client.post("/knowledge/upload", files={"file": ("notes.md", b"# RRF")})
+        resp = client.post("/knowledge/upload", files={"file": ("notes.md", b"# RRF")}, headers=user["headers"])
         assert resp.status_code == 200
         assert resp.json()["filename"] == "notes.md"
         assert (tmp_path / "notes.md").read_bytes() == b"# RRF"
@@ -373,6 +439,52 @@ class TestNotes:
         title_part = captured["note"].split("/", 1)[1]
         for illegal in ("/", ":", "*", "?", '"'):
             assert illegal not in title_part
+
+    def test_save_into_custom_folder(self, client, user, monkeypatch):
+        """folder 参数：自定义目录（含多级）按原样传递并回显，默认仍是工作台笔记。"""
+        captured = {}
+        monkeypatch.setattr(
+            "tools.obsidian.save_note_to_vault",
+            lambda note, content: captured.update(note=note) or {"ok": True, "path": f"/vault/{note}.md"},
+        )
+        resp = client.post(
+            "/notes/save",
+            json={"title": "闭包", "content": "正文", "folder": "学习/Python"},
+            headers=user["headers"],
+        )
+        assert resp.status_code == 200
+        assert captured["note"] == "学习/Python/闭包"
+        assert resp.json()["folder"] == "学习/Python"
+        assert resp.json()["path"] == "/vault/学习/Python/闭包.md"
+
+    def test_save_rejects_traversal_folder(self, client, user, monkeypatch):
+        """目录含 . / .. 时显式 400，绝不写出 vault（双保险之外给出可读报错）。"""
+        monkeypatch.setattr(
+            "tools.obsidian.save_note_to_vault",
+            lambda note, content: {"ok": True, "path": "x"},
+        )
+        for bad in ("..", "../escape", "a/../b", "."):
+            resp = client.post(
+                "/notes/save",
+                json={"title": "t", "content": "正文", "folder": bad},
+                headers=user["headers"],
+            )
+            assert resp.status_code == 400, f"folder={bad!r} 应被 400 拒绝"
+
+    def test_save_folder_falls_back_to_workbench(self, client, user, monkeypatch):
+        """folder 传空/非法字符段后落回默认目录；路径跳转之外仍可读。"""
+        captured = {}
+        monkeypatch.setattr(
+            "tools.obsidian.save_note_to_vault",
+            lambda note, content: captured.update(note=note) or {"ok": True, "path": "x"},
+        )
+        resp = client.post(
+            "/notes/save",
+            json={"title": "t", "content": "正文", "folder": ""},
+            headers=user["headers"],
+        )
+        assert resp.status_code == 200
+        assert captured["note"] == "工作台笔记/t"
 
     def test_save_session_requires_ownership(self, client, register_user):
         alice = register_user("alice")

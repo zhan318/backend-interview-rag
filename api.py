@@ -13,7 +13,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from agent.agent import Agent
 from auth import create_new_session as auth_create_session
@@ -36,6 +36,7 @@ from auth import update_display_name as auth_update_display_name
 from auth import update_password as auth_update_password
 from chatbot.chatbot import MODEL_PRESETS, get_available_models, get_default_provider
 from config import LLM_PROVIDER, MODEL_CATALOG
+from knowledge.config import config as kb_config
 from knowledge.pipeline import index_documents, index_obsidian
 from knowledge.pipeline import query as rag_query
 from memory.memory import Memory
@@ -336,13 +337,23 @@ def get_agent(session_id: str) -> Agent:
 
 class ChatRequest(BaseModel):
     message: str
-    session_id: str = "default_session"
+    # 空 = 未指定，路由层解析为当前用户的默认会话（会话归属见 _resolve_chat_session_id）
+    session_id: str = ""
     model_provider: str = LLM_PROVIDER
     mode: str = "workspace"  # workspace | interview
     # 深度思考开关：None = 用服务端默认（config.LLM_THINKING，默认关闭）
     thinking: bool | None = None
     # 型号覆盖：空 = 用该厂商默认型号（.env 的 *_MODEL）
     model: str = ""
+
+    @field_validator("message")
+    @classmethod
+    def _message_not_blank(cls, v: str) -> str:
+        """空/纯空白消息直接 422，不让它进 Agent 链路（上游 LLM 会 400 且原文不能透出）。"""
+        v = v.strip()
+        if not v:
+            raise ValueError("消息不能为空")
+        return v
 
 
 class LLMKeyRequest(BaseModel):
@@ -422,6 +433,9 @@ class InterviewSaveRequest(BaseModel):
 class NoteSaveRequest(BaseModel):
     title: str = ""
     content: str
+    # 可选保存目录（vault 内相对路径，如「工作台笔记」「学习/Python」）。
+    # 空 = 用默认目录「工作台笔记」；后端会做逐段消毒 + 路径逃逸拒绝
+    folder: str = ""
 
 
 class SessionUpdateRequest(BaseModel):
@@ -767,7 +781,10 @@ async def interview_finish(request: InterviewSaveRequest, user_id: int = Depends
 
 @app.post("/notes/save")
 async def notes_save(request: NoteSaveRequest, user_id: int = Depends(get_current_user)):
-    """把一段内容（如助手回复）快捷保存为 Obsidian 笔记（工作台笔记/目录）。"""
+    """把一段内容（如助手回复）快捷保存为 Obsidian 笔记。
+
+    默认存到「工作台笔记/」，可通过 folder 指定 vault 内相对目录（支持多级，如「学习/Python」）。
+    """
     import re
     from datetime import datetime
 
@@ -784,12 +801,25 @@ async def notes_save(request: NoteSaveRequest, user_id: int = Depends(get_curren
     else:
         title = re.sub(r'[\\/:*?"<>|\n\r]+', " ", title).strip()
 
-    result = save_note_to_vault(f"工作台笔记/{title}", content)
+    # 目录逐段消毒：允许中文/子目录（a/b），禁掉非法字符；显式拒绝「..」防路径逃逸
+    # （save_note_to_vault 内部还有 vault 内路径校验兜底，这里先给出可读的 400）
+    folder = (request.folder or "").strip().strip("/") or "工作台笔记"
+    raw_segments = folder.split("/")
+    if any(seg in ("..", ".") for seg in raw_segments):
+        raise HTTPException(status_code=400, detail="目录不能包含路径跳转（. 或 ..）")
+    segments = [re.sub(r'[\\/:*?"<>|\n\r]+', " ", seg).strip() for seg in raw_segments]
+    segments = [seg for seg in segments if seg]
+    if not segments:
+        raise HTTPException(status_code=400, detail="目录不合法")
+    folder = "/".join(segments)
+
+    result = save_note_to_vault(f"{folder}/{title}", content)
     if not result["ok"]:
         raise HTTPException(status_code=400, detail=result["message"])
     return {
         "ok": True,
         "title": title,
+        "folder": folder,
         "path": result["path"],
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
@@ -955,8 +985,6 @@ def _check_chroma_light() -> bool | str:
     """轻量检查 Chroma 持久化文件是否可读（不实例化 client、不加载 embedding 模型）。"""
     import sqlite3
 
-    from knowledge.config import config as kb_config
-
     db_file = Path(kb_config.VECTOR_DB_DIR) / "chroma.sqlite3"
     if not db_file.exists():
         return f"{db_file} 不存在"
@@ -1052,6 +1080,22 @@ async def _auto_title_session(session_id: str, user_id: int, first_message: str)
         logger.warning("会话标题更新失败: %s", e)
 
 
+def _resolve_chat_session_id(raw_session_id: str, user_id: int) -> str:
+    """解析并校验聊天会话归属：空 → 用户默认会话；不存在/非本人 → 404。
+
+    /chat 与 /chat/stream 是唯一能把消息写进会话历史的入口，
+    必须与 GET /user/sessions/{id}/messages 用同一标准校验归属。
+    此前缺这层校验：任何登录用户拿他人 session_id 调 /chat 即可向其
+    会话写消息，且 Agent 重建上下文会加载他人历史/摘要（跨用户读写泄露）。
+    """
+    sid = (raw_session_id or "").strip()
+    if not sid:
+        sid = get_default_session(user_id) or f"u{user_id}_default"
+    if auth_get_session_history(user_id, sid) is None:
+        raise HTTPException(status_code=404, detail="会话不存在或不属于当前用户")
+    return sid
+
+
 def _translate_agent_error(exc: Exception) -> HTTPException:
     """把 LLM 供应商异常翻译成稳定的 HTTP 语义。
 
@@ -1066,25 +1110,32 @@ def _translate_agent_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=503, detail="模型服务繁忙（触发限流），请稍后重试")
     if isinstance(exc, APITimeoutError):
         return HTTPException(status_code=504, detail="模型响应超时，请稍后重试")
-    return HTTPException(status_code=500, detail=f"Agent 处理失败: {exc}")
+    # 通用异常不回显 str(exc)：上游报错可能含厂商细节（如 GLM 错误码原文），
+    # 只进服务端日志；与全局异常处理器的脱敏口径保持一致
+    logger.error("Agent 执行失败（详情只进日志）: %s", exc, exc_info=True)
+    return HTTPException(status_code=500, detail="Agent 处理失败，请稍后重试")
 
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest, user_id: int = Depends(get_current_user)):
+    # 校验会话归属（空 session_id 解析为用户默认会话），防跨用户读写
+    session_id = _resolve_chat_session_id(request.session_id, user_id)
     try:
-        agent = get_agent(request.session_id)
+        agent = get_agent(session_id)
         # 全链路异步执行（Agent.arun）：不阻塞事件循环，并发能力显著提升
         reply = await agent.arun(request.message, model_provider=request.model_provider,
                                  user_id=user_id, mode=request.mode,
                                  thinking=request.thinking, model_name=request.model)
         # 首轮对话后异步生成智能标题（fire-and-forget，不阻塞响应）
-        if _is_default_label(memory.get_session_label(user_id, request.session_id)):
-            asyncio.create_task(_auto_title_session(request.session_id, user_id, request.message))
+        if _is_default_label(memory.get_session_label(user_id, session_id)):
+            asyncio.create_task(_auto_title_session(session_id, user_id, request.message))
         return ChatResponse(
             reply=reply,
-            session_id=request.session_id,
+            session_id=session_id,
             model_provider=request.model_provider,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         raise _translate_agent_error(e) from e
 
@@ -1092,7 +1143,9 @@ async def chat_endpoint(request: ChatRequest, user_id: int = Depends(get_current
 @app.post("/chat/stream")
 async def chat_stream_endpoint(request: ChatRequest, user_id: int = Depends(get_current_user)):
     """流式聊天接口（SSE），打字机效果（异步全链路）"""
-    agent = get_agent(request.session_id)
+    # 与 /chat 同标准校验会话归属（SSE 里再抛 HTTPException 不会变成响应码，必须在建流前完成）
+    session_id = _resolve_chat_session_id(request.session_id, user_id)
+    agent = get_agent(session_id)
 
     async def event_generator():
         try:
@@ -1119,12 +1172,14 @@ async def chat_stream_endpoint(request: ChatRequest, user_id: int = Depends(get_
 #  知识库管理接口
 # ═══════════════════════════════════════════
 
-UPLOAD_DIR = Path("knowledge/docs")
+# 上传目录与索引器（knowledge/pipeline.index_documents）同源：都读 KNOWLEDGE_DOCS_DIR。
+# 此前写死相对路径 knowledge/docs，配置指向别处时会出现「上传成功但索引不到」
+UPLOAD_DIR = Path(kb_config.DOCS_DIR)
 ALLOWED_EXTENSIONS = {".txt", ".md", ".pdf"}
 
 
 @app.post("/knowledge/upload")
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(file: UploadFile = File(...), user_id: int = Depends(get_current_user)):
     """上传文档到知识库（PDF/TXT/MD）"""
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
@@ -1151,7 +1206,7 @@ async def upload_document(file: UploadFile = File(...)):
 
 
 @app.post("/knowledge/index")
-async def index_knowledge():
+async def index_knowledge(user_id: int = Depends(get_current_user)):
     """索引 knowledge/docs/ 下的所有文档到向量库"""
     try:
         count = index_documents()
@@ -1165,7 +1220,7 @@ async def index_knowledge():
 
 
 @app.post("/knowledge/query", response_model=KnowledgeQueryResponse)
-async def query_knowledge(request: KnowledgeQueryRequest):
+async def query_knowledge(request: KnowledgeQueryRequest, user_id: int = Depends(get_current_user)):
     """基于知识库生成回答"""
     try:
         answer = rag_query(request.question)
@@ -1177,7 +1232,7 @@ async def query_knowledge(request: KnowledgeQueryRequest):
 # ========== Obsidian 知识库接口（独立 collection，排除隐私文件）==========
 
 @app.post("/obsidian/index")
-async def index_obsidian_endpoint(force: bool = False):
+async def index_obsidian_endpoint(force: bool = False, user_id: int = Depends(get_current_user)):
     """增量索引 Obsidian vault 到独立向量集合（自动排除 OBSIDIAN_EXCLUDE 清单中的隐私文件）。
 
     - force=false：仅处理新增/变更/删除的文件（按 mtime 判断），效率高。
@@ -1201,7 +1256,7 @@ async def index_obsidian_endpoint(force: bool = False):
 
 
 @app.get("/obsidian/status")
-async def obsidian_status():
+async def obsidian_status(user_id: int = Depends(get_current_user)):
     """查看 Obsidian 索引状态：vault 路径、排除清单、已索引切片数。"""
     from config import OBSIDIAN_COLLECTION, OBSIDIAN_EXCLUDE, OBSIDIAN_VAULT_DIR
     from knowledge.vector_store import get_vector_store
