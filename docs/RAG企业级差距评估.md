@@ -395,3 +395,28 @@ connector、ACL 同步、多租户、分布式向量库。面试能讲清两个�
 - 未跑新的检索评测（引用的是 2026-11-19 的报告，语料若有变动结论可能漂移）；
 - 未审 `memory/`、`interview.py`、`mbti.py` 等非 RAG 模块；
 - 未做任何代码修改，本文所有"方案"均为建议，落地前需逐项确认。
+
+---
+
+## 十一、修复进度对账（2026-11-30 增补）
+
+原评估为只读审计，不动代码。以下为评估发布后逐项落地的修复对账：
+
+| 项 | 状态 | 证据 / commit |
+|---|---|---|
+| 4.1 工具层返回答案（A1） | ✅ 已修 | c575ebf：检索工具只返回编号+来源+原文，生成交主链路；`eval_a1_architecture.py` 验证 2N+1→N+1；65bda88 前端角标 |
+| 5.1 上传路径穿越 + 无大小限制 | ✅ 已修 | 023fbff：文件名 basename 清洗 + resolve 兜底 + `KNOWLEDGE_MAX_UPLOAD_MB`（默认 20）超限 413 |
+| 4.3 上传链路索引不幂等（A3） | ✅ 已修 | e8e12b7：确定性 id（路径哈希+序号）+ mtime/切片数对比，重复索引不累积；删文件同步清理 ghost chunks |
+| B1 文档登记表 | ✅ 已修 | e8e12b7：`knowledge/doc_registry.py` SQLite 登记表；`GET /knowledge/documents` 列出、`DELETE /knowledge/documents/{doc_id}` 三方清理 |
+| 4.2 上传知识库二等公民（A2） | ✅ 已修 | c131354：通用 `retrieve(question, collection, k)`，上传链路同样有 hybrid + rerank + 阈值拒答 |
+| 4.6-1 锁内检索串行 | ✅ 已修 | 2026-11-27：写优先读写锁（`utils/rwlock.py`），见 `eval/reports/index-lock-report.md` |
+| 4.6-2/3 rerank 过载与无快速失败 | ✅ 已修 | `reranker.py`：BoundedSemaphore + RERANK_TIMEOUT + 三态降级计数（方案 C） |
+| B3 索引阻塞事件循环 | ◐ 部分 | `asyncio.to_thread` 已接入（不再卡循环）；任务队列 / job 状态机未做 |
+| 4.7 生成层可信约束 | ❌ 未修 | 行内引用合法性校验、groundedness 兜底、间接提示注入防护待做 |
+| 4.4 元数据过滤 / ACL（B2） | ❌ 未修 | chunk 已落 `doc_id` 元数据（登记表可按文档删向量），检索侧 `where=` pre-filter 待做 |
+| 4.5 任务队列 / 蓝绿索引 | ❌ 未修 | 企业特性，按第七节方案 C 口径只补认知 |
+| 5.2 / 5.3 / 5.4 查询改写 / 多样性 / 缓存 | ❌ 未修 | 待做 |
+
+> 对账时点 2026-11-30。已修项均有测试锁定：`tests/test_doc_registry.py`（12 例）、
+> `tests/test_retrieval_shared.py`（4 例）、`tests/test_api.py::TestKnowledge`（上传安全 + 文档管理）。
+> 注意：`RERANK_THRESHOLD=0.2` 在 Obsidian 语料校准，上传文档语料扩大后需按第五节口径重校。
