@@ -72,7 +72,9 @@ _INTERVIEW_GUIDE = (
     "- 禁止先寒暄、确认主题、答疑\n"
     "- 禁止直接回答用户问的知识本身\n"
     "\n"
-    "只做一件事：调 mock_interview 出第一题。出题后等用户回答，给简短点评，再出下一题。\n"
+    "只做一件事：调 mock_interview 出第一题。出题后等用户回答。\n"
+    "收到用户回答后，你的输出格式严格固定为一行：「点评：<一两句话评价回答质量>」。\n"
+    "除这一行外不要输出任何其他内容：不要复述题目原文、不要出下一题（下一题由系统自动给出）、不要重复之前的对话。\n"
     "用中文出题。"
 )
 
@@ -321,6 +323,7 @@ class Agent:
         # ── 面试模式：第一轮直接出题（跳过 LLM 自由回答，保证一题一答）──
         if mode == "interview" and self._interview_first:
             self._interview_first = False
+            self._interview_topic = message  # 保存主题，后续轮都按这个出题（与流式路径一致）
             mock_result = registry.tools.get("mock_interview")(message, self._interview_index)
             self._interview_index += 1
             answer = (
@@ -370,7 +373,7 @@ class Agent:
             response = chat(
                 self.messages,
                 tools=registry.schemas,
-                tool_choice="auto",
+                tool_choice=("none" if mode == "interview" else "auto"),  # 面试模式点评轮禁用工具：出题只由 Agent 自动调用，避免 LLM 抢答导致计数错位
                 provider=model_provider,
                 user_key=user_key,
                 thinking=thinking,
@@ -462,6 +465,7 @@ class Agent:
         # ── 面试模式：第一轮直接出题（跳过 LLM 自由回答，保证一题一答）──
         if mode == "interview" and self._interview_first:
             self._interview_first = False
+            self._interview_topic = message  # 保存主题，后续轮都按这个出题（与流式路径一致）
             mock_result = await asyncio.to_thread(
                 registry.tools.get("mock_interview"), message, self._interview_index,
             )
@@ -510,7 +514,7 @@ class Agent:
             response = await achat(
                 self.messages,
                 tools=registry.schemas,
-                tool_choice="auto",
+                tool_choice=("none" if mode == "interview" else "auto"),  # 面试模式点评轮禁用工具：出题只由 Agent 自动调用，避免 LLM 抢答导致计数错位
                 provider=model_provider,
                 user_key=user_key,
                 thinking=thinking,
@@ -652,7 +656,7 @@ class Agent:
             response = chat(
                 self.messages,
                 tools=registry.schemas,
-                tool_choice="auto",
+                tool_choice=("none" if mode == "interview" else "auto"),  # 面试模式点评轮禁用工具：出题只由 Agent 自动调用，避免 LLM 抢答导致计数错位
                 provider=model_provider,
                 user_key=user_key,
                 thinking=thinking,
@@ -663,6 +667,7 @@ class Agent:
 
             if finish_reason != "tool_calls":
                 # ── 最终回答：流式输出 ──
+                collected = ""  # 与 _arun_stream_impl 对齐：先初始化再累加，否则 NameError 会被下方 except 吞掉、静默降级为非流式
                 try:
                     stream = chat_stream(
                         self.messages,
@@ -863,7 +868,7 @@ class Agent:
             response = await achat(
                 self.messages,
                 tools=registry.schemas,
-                tool_choice="auto",
+                tool_choice=("none" if mode == "interview" else "auto"),  # 面试模式点评轮禁用工具：出题只由 Agent 自动调用，避免 LLM 抢答导致计数错位
                 provider=model_provider,
                 user_key=user_key,
                 thinking=thinking,

@@ -87,3 +87,40 @@ def test_clear_memory(patched_agent, memory):
     assert memory.count_messages("test_session") == 0
     assert memory.get_session_summary("test_session") is None
     assert len(patched_agent.messages) == 1  # 只剩 system prompt
+
+
+class _StreamChunk:
+    """模拟 openai 流式 chunk：被测代码只访问 choices[0].delta.content"""
+
+    def __init__(self, delta: str):
+        self.choices = [SimpleNamespace(delta=SimpleNamespace(content=delta))]
+
+
+def test_run_stream_streams_incrementally(patched_agent, monkeypatch):
+    """同步流式通道必须真正流式（collected 先初始化再累加）。
+
+    回归背景：_run_stream_impl 曾在未初始化 collected 的情况下直接累加，
+    NameError 被下方 except 吞掉后静默回退非流式重试——表现为 chat 被调用
+    两次、token 事件一次性整段吐出。此用例锁死「流式成功时不触发回退」。
+    """
+    calls = {"chat": 0, "stream": 0}
+
+    def fake_chat(messages, **kwargs):
+        calls["chat"] += 1
+        msg = SimpleNamespace(content="", tool_calls=[])
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")])
+
+    def fake_chat_stream(messages, **kwargs):
+        calls["stream"] += 1
+        return iter([_StreamChunk("第一段。"), _StreamChunk("第二段。")])
+
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    monkeypatch.setattr(agent_mod, "chat_stream", fake_chat_stream)
+
+    events = list(patched_agent.run_stream("讲一下"))
+
+    assert [e["type"] for e in events] == ["token", "token", "done"]  # 每个 chunk 一个 token
+    assert events[0]["content"] == "第一段。"
+    assert events[-1]["content"] == "第一段。第二段。"
+    # 流式成功不允许走非流式回退：chat 只允许出现 1 次（第 1 轮的工具决策调用）
+    assert calls == {"chat": 1, "stream": 1}
