@@ -674,6 +674,9 @@ class TestDashboard:
         # token 用量聚合（无 LLM 调用时为 0，字段必须在）
         assert body["usage"]["total_tokens"] == 0
         assert body["usage"]["today_calls"] == 0
+        # 分组聚合（无 LLM 调用时为空列表，字段必须在）
+        assert body["usage_by_model"] == []
+        assert body["usage_daily"] == []
 
 
 class TestGithubOAuth:

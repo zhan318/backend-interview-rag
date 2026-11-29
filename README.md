@@ -45,7 +45,7 @@
 - **双登录通道**：本地账号（bcrypt + JWT）与 GitHub OAuth2.0
 - **用户级密钥**：每个用户可填写自己的 DeepSeek / GLM / Qwen Key，覆盖全局配置
 - **多模型切换**：前端按 provider + 具体型号切换，未配 Key 时自动回退兜底厂商
-- **Token 用量统计**：每轮对话落库 provider / model / prompt / completion tokens 与 LLM 调用次数（含流式），看板展示累计与今日消耗
+- **Token 用量统计**：每轮对话落库 provider / model / prompt / completion tokens 与 LLM 调用次数（含流式），看板展示累计与今日消耗，支持按模型 / 按天分组聚合（成本单价换算的数据底座）
 
 ### 🧩 工程
 - **装饰器工具注册**：`@registry.register()` 一行注册，自动从函数签名生成 JSON Schema

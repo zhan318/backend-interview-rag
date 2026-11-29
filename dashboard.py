@@ -23,7 +23,8 @@ def get_stats(memory, user_id: int) -> dict:
     """聚合用户的使用数据，返回看板所需统计。
 
     Returns:
-        {"notes_count", "interview_count", "mbti_count", "session_count", "mbti_history"}
+        {"notes_count", "interview_count", "mbti_count", "session_count", "mbti_history",
+         "usage", "usage_by_model", "usage_daily"}
     """
     from config import OBSIDIAN_VAULT_DIR
 
@@ -49,4 +50,6 @@ def get_stats(memory, user_id: int) -> dict:
         "session_count": len(sessions),
         "mbti_history": mbti_history,
         "usage": memory.get_llm_usage_stats(user_id),
+        "usage_by_model": memory.get_llm_usage_by_model(user_id),
+        "usage_daily": memory.get_llm_usage_daily(user_id),
     }

@@ -388,6 +388,48 @@ class Memory:
             "today_tokens": today_t, "today_calls": today_n,
         }
 
+    def get_llm_usage_by_model(self, user_id: int | None = None) -> list[dict]:
+        """按 provider + model 分组聚合 token 用量，消耗降序（成本单价换算的数据底座）。
+
+        Returns:
+            [{provider, model, prompt_tokens, completion_tokens, total_tokens, calls}]
+        """
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT provider, model, COALESCE(SUM(prompt_tokens), 0),"
+                " COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0),"
+                " COALESCE(SUM(calls), 0)"
+                " FROM llm_usage WHERE user_id IS ?"
+                " GROUP BY provider, model ORDER BY SUM(total_tokens) DESC",
+                (user_id,),
+            )
+            return [
+                {
+                    "provider": r[0], "model": r[1],
+                    "prompt_tokens": r[2], "completion_tokens": r[3],
+                    "total_tokens": r[4], "calls": r[5],
+                }
+                for r in cursor.fetchall()
+            ]
+
+    def get_llm_usage_daily(self, user_id: int | None = None, days: int = 7) -> list[dict]:
+        """按天聚合 token 用量（localtime 归日），最近 days 天、日期升序。
+
+        只返回有消耗的日期（无消耗的日期不占位，图表层自行补零）。
+        """
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT date(created_at, 'localtime') AS day,"
+                " COALESCE(SUM(total_tokens), 0), COALESCE(SUM(calls), 0)"
+                " FROM llm_usage WHERE user_id IS ?"
+                " AND date(created_at, 'localtime') >= date('now', 'localtime', printf('-%d days', ? - 1))"
+                " GROUP BY day ORDER BY day",
+                (user_id, days),
+            )
+            return [{"day": r[0], "total_tokens": r[1], "calls": r[2]} for r in cursor.fetchall()]
+
     def get_session_summary(self, session_id: str) -> dict | None:
         """获取会话摘要，返回 {"summary": str, "compressed_until_id": int} 或 None"""
         with self._connect() as conn:

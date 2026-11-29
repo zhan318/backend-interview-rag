@@ -175,6 +175,41 @@ def test_llm_usage_stats_includes_null_user(memory):
     assert stats["llm_calls"] == 1
 
 
+def test_llm_usage_by_model_groups_and_sorts(memory):
+    memory.save_llm_usage("s1", "deepseek", "deepseek-chat", 10, 5, user_id=1)
+    memory.save_llm_usage("s1", "deepseek", "deepseek-chat", 1, 1, user_id=1)  # 同模型合并
+    memory.save_llm_usage("s1", "glm", "glm-4.5-air", 100, 50, user_id=1)
+    memory.save_llm_usage("s2", "glm", "glm-4.5-air", 999, 999, user_id=2)  # 其他用户不计入
+
+    rows = memory.get_llm_usage_by_model(user_id=1)
+    # 消耗降序
+    assert [(r["provider"], r["model"]) for r in rows] == [("glm", "glm-4.5-air"), ("deepseek", "deepseek-chat")]
+    glm, ds = rows
+    assert (glm["total_tokens"], glm["calls"]) == (150, 1)
+    assert (ds["prompt_tokens"], ds["completion_tokens"]) == (11, 6)
+    assert memory.get_llm_usage_by_model(user_id=None) == []  # IS 匹配：NULL 用户单独归组
+
+
+def test_llm_usage_daily_groups_by_localtime_day(memory):
+    with memory._connect() as conn:
+        conn.execute(
+            "INSERT INTO llm_usage (user_id, session_id, total_tokens, calls, created_at)"
+            " VALUES (1, 's1', 100, 2, datetime('now', 'localtime', '-2 days'))"
+        )
+        conn.execute(
+            "INSERT INTO llm_usage (user_id, session_id, total_tokens, calls, created_at)"
+            " VALUES (1, 's1', 50, 1, datetime('now', 'localtime', '-9 days'))"  # 超出 7 天窗口
+        )
+    memory.save_llm_usage("s1", "deepseek", "deepseek-chat", 7, 3, user_id=1)  # 今天
+
+    rows = memory.get_llm_usage_daily(user_id=1, days=7)
+    assert len(rows) == 2  # 无消耗的日期不占位，-9 天的记录被窗口过滤
+    assert rows[0]["day"] < rows[-1]["day"]  # 日期升序
+    assert (rows[0]["total_tokens"], rows[0]["calls"]) == (100, 2)
+    assert (rows[-1]["total_tokens"], rows[-1]["calls"]) == (10, 1)
+    assert memory.get_llm_usage_daily(user_id=None) == []  # IS 匹配：NULL 用户单独归组
+
+
 # ── 反馈样本回流导出 ──
 
 def test_feedback_samples_join_preceding_question(memory):
