@@ -4,6 +4,7 @@ index_documents()  加载 → 切片 → 向量化 → 存储
 query()            检索 → Prompt → DeepSeek → 答案
 """
 
+import contextlib
 import hashlib
 import re
 import time
@@ -11,7 +12,6 @@ from pathlib import Path
 
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
 from langchain_openai import ChatOpenAI
 
 from config import OBSIDIAN_COLLECTION, OBSIDIAN_EXCLUDE, OBSIDIAN_VAULT_DIR
@@ -24,7 +24,6 @@ from .config import config
 from .doc_registry import DocRegistry, doc_id_for
 from .hybrid import invalidate_bm25
 from .loader import is_path_excluded, load_directory
-from .retriever import get_retriever
 from .vector_store import get_vector_store
 
 logger = get_logger(__name__)
@@ -109,18 +108,8 @@ def _build_llm(provider: str = None, temperature: float = 0.3) -> ChatOpenAI:
 
 
 def _build_chain():
-    """构建 LCEL Chain：retrieve → context → prompt → llm → output"""
-    llm = _build_llm()
-
-    retriever = get_retriever().get_langchain_retriever()
-
-    chain = (
-        {"context": retriever | _format_context, "question": RunnablePassthrough()}
-        | RAG_PROMPT
-        | llm
-        | StrOutputParser()
-    )
-
+    """构建生成链：Prompt → LLM → 文本（检索已由通用 retrieve() 承担）"""
+    chain = RAG_PROMPT | _build_llm() | StrOutputParser()
     logger.info("RAG 生成链路初始化完成")
     return chain
 
@@ -229,7 +218,10 @@ _chain = None
 
 
 def query(question: str) -> str:
-    """RAG 查询：检索 → DeepSeek 生成自然语言答案（同步版）
+    """RAG 查询：两阶段检索 → LLM 生成自然语言答案（同步版）
+
+    检索与 Obsidian 链路同源（通用 retrieve()）：dense + BM25 → RRF → 精排 + 阈值，
+    不再是纯 dense top3；「库中无相关内容」时明确拒答而非硬塞资料。
 
     Args:
         question: 用户问题
@@ -247,12 +239,18 @@ def query(question: str) -> str:
         if n == 0:
             return "知识库中暂无内容，请先往 knowledge/docs/ 目录添加文档"
 
+    _, _, docs = retrieve(question, config.COLLECTION_NAME)
+    if not docs:
+        return "（知识库中未找到相关内容）"
+
+    context = _format_context(docs)
+
     # 构建 Chain（首次或 store 重建后）
     if _chain is None:
         _chain = _build_chain()
 
     try:
-        answer = _chain.invoke(question)
+        answer = _chain.invoke({"context": context, "question": question})
         logger.info("RAG 生成完成")
         return answer
     except Exception as e:
@@ -277,19 +275,20 @@ def retrieve_knowledge_passages(question: str, k: int | None = None):
       · query()  → 检索 + 生成答案，供 /knowledge/query 这个固定 RAG 旁路使用；
       · 本函数   → 只返回「编号 + 来源 + 原文」，供 Agent 工具使用，
                    生成由主链路统一做一次（避免 Agent 拿到二手答案再复述）。
+
+    检索能力与 Obsidian 链路同源（A2 下沉）：dense + BM25 → RRF → 精排 + 阈值，
+    不再是纯 dense top3 的「二等公民」链路。
     """
     from .passages import to_passages
 
     store = get_vector_store()
-    top_k = k or config.RETRIEVE_TOP_K
-
     if store.count() == 0:
         logger.info("知识库为空，自动索引")
         if index_documents() == 0:
             return []
 
-    docs = store.search(question, k=top_k)
-    return to_passages(docs)
+    _, _, merged = retrieve(question, config.COLLECTION_NAME, k)
+    return to_passages(merged)
 
 
 # ═══════════════════════════════════════════
@@ -585,28 +584,32 @@ _obsidian_llm = None
 _obsidian_llm_provider = None
 
 
-def retrieve_obsidian(question: str, k: int | None = None):
-    """Obsidian 两阶段检索：dense + BM25 宽召回 → RRF 融合 → Cross-Encoder 精排。
+def retrieve(question: str, collection: str, k: int | None = None, *, rwlock=None):
+    """通用两阶段检索：dense + BM25 宽召回 → RRF 融合 → Cross-Encoder 精排 + 阈值。
 
     1) 召回阶段：dense 语义检索与 BM25 稀疏检索各取 RECALL_N 条（宽召回）
     2) 融合阶段：RRF 对两路排名做融合去重，得到候选集
     3) 精排阶段：Cross-Encoder 对候选逐条算 query-文档相关性，取 top_k（严筛选）
 
-    返回 (dense_docs, bm25_docs, merged_docs)，供 query 与 eval 共用，
-    避免多处重复检索逻辑（此前 query_obsidian / eval_retrieval / eval_generation 各写一份）。
+    collection 只是参数：Obsidian 与上传文档（knowledge_base）两条链路共用同一套
+    检索能力，不再「同一个系统两套检索质量」（评估报告 A2）。
+    注意：RERANK_THRESHOLD 是在 Obsidian 语料上校准的（见 config 注释），
+    上传文档语料差异大时需重新校准。
+    rwlock 传读写锁时，召回段持其读锁与索引重建互斥（Obsidian 的「删旧→写新」窗口保护）；
+    knowledge_base 无此约束，传 None 即可。
 
-    dense_docs / bm25_docs 是各路的原始召回结果（供评测分层统计单独命中率），
-    merged_docs 是最终送 LLM 的上下文（已经过精排）。
+    Returns:
+        (dense_docs, bm25_docs, merged_docs)：前两者供评测分层统计单独命中率，
+        merged_docs 是最终送 LLM 的上下文（已经过精排）。
     """
     from .hybrid import fuse_documents, get_bm25_retriever
 
-    store = get_vector_store(OBSIDIAN_COLLECTION)
+    store = get_vector_store(collection)
     top_k = k or config.RETRIEVE_TOP_K
     recall_n = max(config.RETRIEVE_RECALL_N, top_k)
 
-    # 与 index_obsidian 互斥：避免在「删旧 chunk → 写新 chunk」的窗口期读到不完整索引。
-    # 持读锁（非互斥锁）：多个检索请求可以同时进来，只有重建索引时才独占。
-    with _obsidian_rwlock.read():
+    recall_ctx = rwlock.read() if rwlock else contextlib.nullcontext()
+    with recall_ctx:
         started = time.perf_counter()
         dense_docs = store.search(question, k=recall_n)
         RETRIEVAL_STAGE_DURATION.labels(stage="dense").observe(time.perf_counter() - started)
@@ -637,6 +640,15 @@ def retrieve_obsidian(question: str, k: int | None = None):
     # 空结果占比是「知识库覆盖度」的直接信号：持续偏高说明语料缺口或阈值过严
     RAG_QUERIES_TOTAL.labels(result="hit" if merged else "empty").inc()
     return dense_docs, bm25_docs, merged
+
+
+def retrieve_obsidian(question: str, k: int | None = None):
+    """Obsidian 两阶段检索（通用 retrieve() 的 Obsidian 入口）。
+
+    单独保留函数形态：eval_retrieval / eval_ablation / query_obsidian 都按此签名调用，
+    且 Obsidian 需要传读写锁与索引重建互斥。
+    """
+    return retrieve(question, OBSIDIAN_COLLECTION, k, rwlock=_obsidian_rwlock)
 
 
 def retrieve_obsidian_passages(question: str, k: int | None = None):

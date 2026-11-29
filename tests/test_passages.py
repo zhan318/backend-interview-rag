@@ -117,10 +117,15 @@ class TestFormat:
 
 
 class _FakeStore:
-    """最小向量库替身：只实现检索路径用到的 count / search。"""
+    """最小向量库替身：实现检索路径用到的 count / search / BM25 语料 get。
 
-    def __init__(self, docs=None):
+    A2 检索下沉后，knowledge_base 也走通用 retrieve()（dense + BM25 → RRF → 精排），
+    所以替身还要提供 BM25Retriever._ensure_loaded 需要的 get(include=...) 面。
+    """
+
+    def __init__(self, docs=None, collection_name="fake"):
         self._docs = docs or []
+        self.collection_name = collection_name
         self.search_calls: list[dict] = []
 
     def count(self) -> int:
@@ -129,6 +134,13 @@ class _FakeStore:
     def search(self, query: str, k: int | None = None):
         self.search_calls.append({"query": query, "k": k})
         return self._docs[: (k or 3)]
+
+    def get(self, ids=None, include=None):
+        return {
+            "ids": [str(i) for i in range(len(self._docs))],
+            "documents": [d.page_content for d in self._docs],
+            "metadatas": [dict(d.metadata) for d in self._docs],
+        }
 
 
 def _called_names(func) -> set[str]:
@@ -268,7 +280,8 @@ class TestRetrievalWiring:
         assert len(passages) == 1
         assert passages[0].content == "知识库正文"
         assert passages[0].source == "a.md"
-        assert store.search_calls == [{"query": "问题", "k": 2}]
+        # 两阶段检索：search 收到的是宽召回口径（recall_n=20），不再是最终 top_k
+        assert store.search_calls == [{"query": "问题", "k": 20}]
 
     def test_obsidian_passages_empty_store_returns_empty_list(self, monkeypatch):
         from knowledge import pipeline as pl
