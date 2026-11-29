@@ -59,9 +59,9 @@ async def _fetch_json_async(url: str) -> dict:
 
 def _build_github_url() -> str:
     """构造 GitHub AI 趋势搜索 URL"""
-    from datetime import datetime, timedelta
+    from datetime import UTC, datetime, timedelta
 
-    since = (datetime.utcnow() - timedelta(days=30)).strftime("%Y-%m-%d")
+    since = (datetime.now(UTC) - timedelta(days=30)).strftime("%Y-%m-%d")
     ai_topics = [
         "artificial-intelligence",
         "machine-learning",
