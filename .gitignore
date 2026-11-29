@@ -65,3 +65,6 @@ knowledge/chroma_db.bak-*/
 .coverage.*
 coverage.xml
 htmlcov/
+
+# 反馈回流候选（eval/import_feedback.py 本地生成物，人工整理后才进 golden_set.jsonl）
+eval/feedback_candidates.jsonl

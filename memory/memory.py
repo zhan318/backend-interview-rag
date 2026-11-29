@@ -302,6 +302,46 @@ class Memory:
             )
             return {r[0]: r[1] for r in cursor.fetchall()}
 
+    def get_feedback_samples(self, rating: str = "down", limit: int = 100) -> list[dict]:
+        """导出已评价的 assistant 消息及其提问（点踩/点赞样本回流评测用）。
+
+        question 取该 assistant 消息之前最近的一条 user 消息（相关子查询 join）。
+        Args:
+            rating: 'up' | 'down'
+        Returns:
+            [{session_id, message_id, rating, updated_at, answer, question_id, question}]，
+            按反馈时间倒序（同秒并列按插入序）；找不到前置 user 消息时 question / question_id 为 None。
+        """
+        if rating not in ("up", "down"):
+            raise ValueError("rating 只支持 up / down")
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT f.session_id, f.message_id, f.rating, f.updated_at,
+                       c.content,
+                       q.id, q.content
+                FROM message_feedback f
+                JOIN conversations c ON c.id = f.message_id
+                LEFT JOIN conversations q ON q.id = (
+                    SELECT MAX(id) FROM conversations
+                    WHERE session_id = f.session_id AND role = 'user' AND id < f.message_id
+                )
+                WHERE f.rating = ?
+                ORDER BY f.updated_at DESC, f.id DESC
+                LIMIT ?
+                """,
+                (rating, limit),
+            )
+            return [
+                {
+                    "session_id": r[0], "message_id": r[1], "rating": r[2],
+                    "updated_at": r[3], "answer": r[4],
+                    "question_id": r[5], "question": r[6],
+                }
+                for r in cursor.fetchall()
+            ]
+
     # ========== LLM token 用量（成本可观测） ==========
 
     def save_llm_usage(self, session_id: str, provider: str, model: str,

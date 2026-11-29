@@ -39,6 +39,24 @@ golden_set.jsonl（评测集：问题 → 期望命中文档 → 期望答案要
 **扩展方法**：翻自己的笔记，把真实会问的问题记下来；每类保持 10-20 条；
 50 条起步、100 条更有统计意义。
 
+## 反馈回流（一线样本 → golden set 候选）
+
+前端点赞 / 点踩的问答会落库（`message_feedback` 表），导出脚本把它们捞成
+golden set 候选（零 LLM 成本，只读库）：
+
+```bash
+# 导出点踩样本（默认），--rating up 导出点赞样本
+.venv/Scripts/python eval/import_feedback.py [--limit 100] [--out eval/feedback_candidates.jsonl]
+```
+
+产出 `feedback_candidates.jsonl`：每条含 `question`（该回答前最近的 user 消息）、
+`answer`、出处（session / 消息 id / 评价时间），并与 golden set 已有问题判重
+（`already_in_golden=true` 可直接跳过）。
+
+**候选不是成品样本**：`expected_docs` / `answer_points` / `category` / `difficulty`
+需人工对照笔记补全归类后，再并入 `golden_set.jsonl`（删掉候选专有的
+`answer` / `already_in_golden` / `feedback` 字段）。
+
 ## 运行方法（在项目根目录）
 
 ```bash

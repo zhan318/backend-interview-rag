@@ -1,5 +1,6 @@
 """测试 Memory 层：用户认证 + 会话摘要（上下文压缩的存储部分）"""
 
+import pytest
 
 # ── 认证 ──
 
@@ -172,3 +173,41 @@ def test_llm_usage_stats_includes_null_user(memory):
     stats = memory.get_llm_usage_stats(user_id=None)
     assert stats["total_tokens"] == 10
     assert stats["llm_calls"] == 1
+
+
+# ── 反馈样本回流导出 ──
+
+def test_feedback_samples_join_preceding_question(memory):
+    """question 取该回答前最近一条 user 消息；按反馈时间倒序（同秒按插入序）"""
+    memory.save_message("s1", "user", "第一问")
+    memory.save_message("s1", "assistant", "答一")
+    memory.save_message("s1", "user", "第二问")
+    memory.save_message("s1", "assistant", "答二")
+    with memory._connect() as conn:
+        rows = conn.execute(
+            "SELECT id, role FROM conversations WHERE session_id = 's1' ORDER BY id"
+        ).fetchall()
+    q1_id, a1_id = rows[0][0], rows[1][0]
+    q2_id, a2_id = rows[2][0], rows[3][0]
+
+    memory.save_message_feedback(1, "s1", a1_id, "down")
+    memory.save_message_feedback(1, "s1", a2_id, "down")
+
+    samples = memory.get_feedback_samples("down")
+    assert [s["message_id"] for s in samples] == [a2_id, a1_id]
+    by_id = {s["message_id"]: s for s in samples}
+    assert by_id[a1_id]["question"] == "第一问" and by_id[a1_id]["question_id"] == q1_id
+    assert by_id[a2_id]["question"] == "第二问" and by_id[a2_id]["question_id"] == q2_id
+    assert by_id[a1_id]["answer"] == "答一"
+
+
+def test_feedback_samples_filters_rating_and_validates(memory):
+    memory.save_message("s1", "user", "问")
+    memory.save_message("s1", "assistant", "答")
+    with memory._connect() as conn:
+        mid = conn.execute("SELECT MAX(id) FROM conversations").fetchone()[0]
+    memory.save_message_feedback(1, "s1", mid, "down")
+
+    assert memory.get_feedback_samples("up") == []  # 只导出请求的评分方向
+    with pytest.raises(ValueError):
+        memory.get_feedback_samples("meh")
