@@ -3,7 +3,7 @@ import InterviewExam from './InterviewExam'
 import Markdown from './markdown'
 import Toast from './Toast'
 import Button from './Button'
-import { apiFetch } from './api'
+import { apiFetch, streamChat } from './api'
 
 interface Message {
   role: 'user' | 'assistant'
@@ -45,6 +45,29 @@ const SUGGESTED_TOPICS = [
   '今天 AI 圈有什么新闻',
 ]
 
+// ── 工具 chip / 模式胶囊 → 注入消息的 hint 行（唯一来源，buildUserMessage 与 stripHints 共用）──
+// hint 是给 LLM 的注入指令，会随消息落库；展示层必须剥掉（见 stripHints），否则历史加载后
+// 用户气泡会露出「【允许调用联网搜索获取最新信息】…」这类指令文本
+const HINT_LINES = {
+  knowledgeMode: '【请基于我的 Obsidian 知识库回答，直接引用笔记内容】',
+  interviewMode: '【这是模拟面试模式，按出题→倾听→点评节奏进行】',
+  deepThink: '【允许多轮工具调用，逐步推理】',
+  webSearch: '【允许调用联网搜索获取最新信息】',
+  knowledgeBase: '【优先检索 Obsidian 知识库】',
+} as const
+
+// 剥掉用户消息开头的已知 hint 行（含紧随的空行），还原用户输入原文。
+// 只匹配整行精确相等，用户自己手打「【xxx】」且不等于 hint 原文时不受影响。
+const stripHints = (content: string): string => {
+  const known = new Set<string>(Object.values(HINT_LINES))
+  const lines = content.split('\n')
+  let i = 0
+  while (i < lines.length && known.has(lines[i].trim())) i++
+  if (i === 0) return content
+  while (i < lines.length && !lines[i].trim()) i++
+  return lines.slice(i).join('\n')
+}
+
 function App() {
   // ── 认证状态 ──
   const [token, setToken] = useState(() => localStorage.getItem('token') || '')
@@ -67,10 +90,42 @@ function App() {
   const [defaultModels, setDefaultModels] = useState<Record<string, string>>({})
   const [modelName, setModelName] = useState('')
   const [isDark, setIsDark] = useState(false)
-  const [toast, setToast] = useState('')
+  const [toast, setToast] = useState<{ text: string; dur: number } | null>(null)
+  // showToast(text, dur)：dur 默认 2s；带路径/重要结果的提示建议 4s
+  const showToast = (text: string, dur = 2000) => setToast({ text, dur })
+  // 复制到剪贴板：优先 Clipboard API，不可用（非安全上下文/无权限）时降级 execCommand
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      showToast('已复制到剪贴板')
+      return
+    } catch { /* 降级 */ }
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      showToast(ok ? '已复制到剪贴板' : '复制失败，请手动选择文本复制')
+    } catch {
+      showToast('复制失败，请手动选择文本复制')
+    }
+  }
+
+  // 「存笔记」对话框：null = 关闭。
+  // 输入用非受控 + ref：对话框每次打开重新挂载，保存时直接读 DOM 值，
+  // 不受 React 受控值回写/批量更新时序影响（受控方案实测会丢目录更新）
+  const noteTitleRef = useRef<HTMLInputElement>(null)
+  const noteFolderRef = useRef<HTMLInputElement>(null)
+  const [noteDraft, setNoteDraft] = useState<{ content: string } | null>(null)
   // 各模型是否真正配置密钥（false = 选中后将用 DeepSeek 兜底）
   const [modelEffective, setModelEffective] = useState<Record<string, boolean>>({})
   const bottomRef = useRef<HTMLDivElement>(null)
+  // 当前聊天流式请求的 AbortController：停止生成按钮触发 abort
+  const chatAbortRef = useRef<AbortController | null>(null)
 
   // ── 认证表单状态 ──
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
@@ -92,6 +147,8 @@ function App() {
   const [menuFor, setMenuFor] = useState<string | null>(null)
   const [editingFor, setEditingFor] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
+  // 删除会话二次确认：null = 关闭，否则为待删除的会话 id（删除不可恢复，不允许一键直删）
+  const [confirmDeleteFor, setConfirmDeleteFor] = useState<string | null>(null)
   const [authError, setAuthError] = useState('')
   const [authLoading, setAuthLoading] = useState(false)
   // 工作模式：工作台｜模拟面试｜知识库（knowledge 走 hint 注入，后端 mode 仍映射为 workspace）
@@ -155,7 +212,7 @@ function App() {
 
   useEffect(() => {
     if (!toast) return
-    const timer = setTimeout(() => setToast(''), 2000)
+    const timer = setTimeout(() => setToast(null), toast.dur)
     return () => clearTimeout(timer)
   }, [toast])
 
@@ -333,9 +390,9 @@ function App() {
         throw new Error(err.detail || '导出失败')
       }
       const data = await res.json()
-      setToast(`已导出档案：${data.path}`)
+      showToast(`已导出档案：${data.path}`)
     } catch (e: any) {
-      setToast(e.message || '导出失败')
+      showToast(e.message || '导出失败')
     } finally {
       setExportingMbti(false)
     }
@@ -349,13 +406,13 @@ function App() {
       if (!res.ok) throw new Error(`加载失败 (HTTP ${res.status})`)
       const data = await res.json()
       setDashboardStats(data)
-      setToast('已更新')
+      showToast('已更新')
     } catch (e: any) {
       // 失败时填默认值（不 null），UI 至少能显示 0，不变全貌空白
       setDashboardStats((prev: any) => prev || {
         notes_count: 0, interview_count: 0, mbti_count: 0, session_count: 0, mbti_history: [],
       })
-      setToast(e?.message || '加载失败')
+      showToast(e?.message || '加载失败')
     } finally {
       setDashboardLoading(false)
     }
@@ -375,9 +432,9 @@ function App() {
         throw new Error(err.detail || '保存失败')
       }
       const data = await res.json()
-      setToast(`已保存到 Obsidian：${data.path}`)
+      showToast(`已保存到 Obsidian：${data.path}`)
     } catch (e: any) {
-      setToast(e.message || '保存失败')
+      showToast(e.message || '保存失败')
     } finally {
       setSavingInterview(false)
     }
@@ -396,30 +453,31 @@ function App() {
         throw new Error(err.detail || '生成失败')
       }
       const data = await res.json()
-      setToast(`已生成画像（基于 ${data.record_count} 份记录）：${data.path}`)
+      showToast(`已生成画像（基于 ${data.record_count} 份记录）：${data.path}`)
     } catch (e: any) {
-      setToast(e.message || '生成失败')
+      showToast(e.message || '生成失败')
     } finally {
       setBuildingWeakness(false)
     }
   }
 
-  // ── 一键存为 Obsidian 笔记 ──
-  const saveAsNote = async (content: string) => {
+  // ── 一键存为 Obsidian 笔记（先弹对话框确认标题与目录）──
+  const saveAsNote = async (content: string, title: string, folder: string) => {
     try {
       const res = await apiFetch(`${apiBase}/notes/save`, {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ content, title, folder }),
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
         throw new Error(err.detail || '保存失败')
       }
       const data = await res.json()
-      setToast(`已存为笔记：${data.path}`)
+      showToast(`已存到 Obsidian：${data.path}`, 4000)
+      setNoteDraft(null)
     } catch (e: any) {
-      setToast(e.message || '保存失败')
+      showToast(e.message || '保存失败')
     }
   }
 
@@ -518,7 +576,11 @@ function App() {
       const res = await apiFetch(`${apiBase}/user/sessions/${sid}/messages?limit=200`, { headers: authHeaders() })
       if (res.ok) {
         const data = await res.json()
-        setMessages(data.messages || [])
+        // 用户消息落库时带 hint 前缀（给 LLM 的注入指令），加载历史时剥掉，
+        // 保证气泡显示 / 复制 / 存笔记看到的都是用户原文
+        setMessages((data.messages || []).map((m: Message) =>
+          m.role === 'user' ? { ...m, content: stripHints(m.content) } : m,
+        ))
       } else if (res.status === 401) {
         clearAuth()
       } else {
@@ -578,6 +640,7 @@ function App() {
         headers: authHeaders(),
       })
       if (res.ok) {
+        showToast('会话已删除')
         if (sid === sessionId) {
           // 如果删除的是当前会话，切换到第一个可用会话
           const remaining = sessions.filter((s: any) => s.session_id !== sid)
@@ -586,15 +649,19 @@ function App() {
           }
         }
         await fetchSessions()
+      } else {
+        showToast('删除失败')
       }
-    } catch {}
+    } catch {
+      showToast('删除失败')
+    }
   }
 
   // ── 会话操作：修改标题 / 保存到笔记 ──
   const renameSession = async (sid: string, label: string) => {
     setEditingFor(null)
     const title = label.trim()
-    if (!title) { setToast('标题不能为空'); return }
+    if (!title) { showToast('标题不能为空'); return }
     try {
       const res = await apiFetch(`${apiBase}/user/sessions/${sid}`, {
         method: 'PATCH',
@@ -606,9 +673,9 @@ function App() {
       setSessions((prev: any[]) => prev.map((s) =>
         s.session_id === sid ? { ...s, label: title } : s,
       ))
-      setToast('标题已更新')
+      showToast('标题已更新')
     } catch (e: any) {
-      setToast(e.message || '修改失败')
+      showToast(e.message || '修改失败')
     }
   }
 
@@ -622,9 +689,9 @@ function App() {
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || '保存失败')
-      setToast(`已保存到 Obsidian：${data.path}`)
+      showToast(`已保存到 Obsidian：${data.path}`)
     } catch (e: any) {
-      setToast(e.message || '保存失败')
+      showToast(e.message || '保存失败')
     }
   }
 
@@ -692,20 +759,27 @@ function App() {
     try {
       for (const [provider, apiKey] of Object.entries(keyDrafts)) {
         if (apiKey && apiKey.trim()) {
-          await apiFetch(`${apiBase}/user/llm-keys`, {
+          // 必须检查 res.ok：HTTP 4xx/5xx（如登录态过期）不会让 fetch 抛错，
+          // 不检查会出现「toast 说已保存、实际什么都没存」的静默失败
+          const res = await apiFetch(`${apiBase}/user/llm-keys`, {
             method: 'PUT',
             headers: authHeaders(),
             body: JSON.stringify({ provider, api_key: apiKey.trim() }),
           })
+          if (res.status === 401) { clearAuth(); throw new Error('登录已过期，请重新登录') }
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}))
+            throw new Error(err.detail || `保存失败（HTTP ${res.status}）`)
+          }
         }
       }
       await fetchLLMKeys()
       await fetchModels()
       setKeyDrafts({})
       setShowKeySettings(false)
-      setToast('密钥已保存')
-    } catch {
-      setToast('保存失败，请重试')
+      showToast('密钥已保存')
+    } catch (e: any) {
+      showToast(e?.message || '保存失败，请重试')
     } finally {
       setKeySaving(false)
     }
@@ -713,12 +787,13 @@ function App() {
 
   const deleteKey = async (provider: string) => {
     try {
-      await apiFetch(`${apiBase}/user/llm-keys/${provider}`, { method: 'DELETE', headers: authHeaders() })
+      const res = await apiFetch(`${apiBase}/user/llm-keys/${provider}`, { method: 'DELETE', headers: authHeaders() })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       await fetchLLMKeys()
       await fetchModels()
-      setToast(`已删除 ${MODEL_INFO[provider]?.label || provider} 的密钥`)
+      showToast(`已删除 ${MODEL_INFO[provider]?.label || provider} 的密钥`)
     } catch {
-      setToast('删除失败')
+      showToast('删除失败')
     }
   }
 
@@ -727,15 +802,12 @@ function App() {
   const buildUserMessage = (raw: string): string => {
     const hints: string[] = []
     // 模式胶囊（中央 welcome 选的）→ 强制语义
-    if (chatMode === 'knowledge') {
-      hints.push('【请基于我的 Obsidian 知识库回答，直接引用笔记内容】')
-    } else if (chatMode === 'interview') {
-      hints.push('【这是模拟面试模式，按出题→倾听→点评节奏进行】')
-    }
+    if (chatMode === 'knowledge') hints.push(HINT_LINES.knowledgeMode)
+    else if (chatMode === 'interview') hints.push(HINT_LINES.interviewMode)
     // 工具能力 chip（输入区下方）→ 可叠加
-    if (toolChips.deepThink) hints.push('【允许多轮工具调用，逐步推理】')
-    if (toolChips.webSearch) hints.push('【允许调用联网搜索获取最新信息】')
-    if (toolChips.knowledgeBase) hints.push('【优先检索 Obsidian 知识库】')
+    if (toolChips.deepThink) hints.push(HINT_LINES.deepThink)
+    if (toolChips.webSearch) hints.push(HINT_LINES.webSearch)
+    if (toolChips.knowledgeBase) hints.push(HINT_LINES.knowledgeBase)
     return hints.length ? `${hints.join('\n')}\n\n${raw}` : raw
   }
 
@@ -762,7 +834,7 @@ function App() {
         localStorage.setItem('session_id', sid)
         await refreshPreservingTitle(sid)
       } catch (e: any) {
-        setToast(e.message || '创建会话失败')
+        showToast(e.message || '创建会话失败')
         return
       }
     }
@@ -776,6 +848,8 @@ function App() {
       { role: 'assistant', content: '' },
     ])
     setLoading(true)
+    const abort = new AbortController()
+    chatAbortRef.current = abort
 
     // 首条消息发出后乐观更新侧边栏标题（后端稍后会异步生成更准的智能标题）
     // 懒创建的会话此刻可能还不在 sessions 列表里：找不到时补一条占位，保证立即显示临时标题而非「新对话」
@@ -790,43 +864,68 @@ function App() {
       })
     }
 
+    // 流式接收：token 事件逐段追加到最后一条 assistant 消息（打字机效果）。
+    // 工具调用阶段后端不吐 token，加载点会一直显示到首段正文到达。
+    let accumulated = ''
     try {
-      const res = await apiFetch(`${apiBase}/chat`, {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ message: finalMessage, session_id: sid, model_provider: modelProvider, mode: backendMode, thinking: thinking, model: modelName }),
-      })
-
-      if (!res.ok) {
-        if (res.status === 401) { clearAuth(); throw new Error('登录已过期，请重新登录') }
-        throw new Error(`请求失败: HTTP ${res.status}`)
-      }
-
-      const data = await res.json()
-      setMessages((prev) => {
-        const next = [...prev]
-        next[next.length - 1] = { role: 'assistant', content: data.reply || '(未获取到回答)' }
-        return next
-      })
+      await streamChat(
+        `${apiBase}/chat/stream`,
+        { message: finalMessage, session_id: sid, model_provider: modelProvider, mode: backendMode, thinking: thinking, model: modelName },
+        authHeaders(),
+        (ev) => {
+          if (ev.type === 'token') {
+            accumulated += ev.content
+          } else if (ev.type === 'done') {
+            // done 携带服务端落库的完整正文（含面试模式追加的下一题块），以它为准
+            accumulated = ev.content || accumulated
+          } else if (ev.type === 'error') {
+            // 后端已把 LLM 失败翻译成可读文案；已有部分正文时追加提示而不是整段替换
+            accumulated = accumulated
+              ? `${accumulated}\n\n（生成中断：${ev.content}）`
+              : `请求失败：${ev.content}`
+          }
+          setMessages((prev) => {
+            const next = [...prev]
+            next[next.length - 1] = { role: 'assistant', content: accumulated }
+            return next
+          })
+        },
+        abort.signal,
+      )
       // 刷新会话列表（更新预览文字）；后端智能标题为异步生成且可能较慢，错开多次刷新兜底
       await refreshPreservingTitle(sid)
       setTimeout(() => refreshPreservingTitle(sid), 3000)
       setTimeout(() => refreshPreservingTitle(sid), 8000)
       setTimeout(() => refreshPreservingTitle(sid), 15000)
     } catch (e: any) {
-      setMessages((prev) => {
-        const next = [...prev]
-        const last = next[next.length - 1]
-        if (last?.role === 'assistant' && !last.content) {
-          next[next.length - 1] = { role: 'assistant', content: `请求失败：${e.message}` }
-        } else {
-          next.push({ role: 'assistant', content: `请求失败：${e.message}` })
-        }
-        return next
-      })
+      if (e?.status === 401) {
+        clearAuth()
+        showToast('登录已过期，请重新登录')
+      } else if (abort.signal.aborted) {
+        // 用户主动停止：保留已生成的部分内容，只轻提示
+        showToast('已停止生成')
+      } else {
+        setMessages((prev) => {
+          const next = [...prev]
+          const last = next[next.length - 1]
+          if (last?.role === 'assistant' && !last.content) {
+            next[next.length - 1] = { role: 'assistant', content: `请求失败：${e.message}` }
+          } else if (last?.role === 'assistant') {
+            // 流式途中断连：保留已生成的部分，追加断连提示
+            next[next.length - 1] = { role: 'assistant', content: `${last.content}\n\n（连接中断：${e.message}）` }
+          }
+          return next
+        })
+      }
     } finally {
+      chatAbortRef.current = null
       setLoading(false)
     }
+  }
+
+  // 停止生成：中断当前流式请求（已生成的部分内容保留在气泡里）
+  const stopGeneration = () => {
+    chatAbortRef.current?.abort()
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -835,6 +934,10 @@ function App() {
 
   // 空会话状态（新对话）：居中构图，输入大卡片展示在页面中部
   const isEmptyState = messages.length === 0 && !historyLoading
+
+  // 流式未开始（最后一条 assistant 消息还没有内容）：显示加载点而不是空气泡
+  const lastMsg = messages[messages.length - 1]
+  const showTypingDots = loading && lastMsg?.role === 'assistant' && !lastMsg.content
 
   // 输入大卡片（空会话时居中、有消息后固定在底部，两处复用同一份 JSX）
   const inputCard = (
@@ -887,22 +990,25 @@ function App() {
           {/* 附件（先占位，为后续支持文件附件预留 UI 锚点） */}
           <button
             type="button"
-            onClick={() => setToast('附件功能待后续版本支持')}
+            onClick={() => showToast('附件功能待后续版本支持')}
             title="附件"
             className={`w-9 h-9 rounded-full flex items-center justify-center cursor-pointer transition ${isDark ? "hover:bg-gray-800 text-gray-500" : "hover:bg-gray-100 text-gray-400"}`}
           >📎</button>
-          {/* 圆形发送按钮 */}
+          {/* 圆形发送按钮：生成中变为停止按钮（ChatGPT 同款交互） */}
           <button
             type="button"
-            onClick={() => sendMessage()}
-            disabled={loading || !input.trim()}
-            title={loading ? '生成中...' : '发送 (Enter)'}
+            onClick={loading ? stopGeneration : () => sendMessage()}
+            disabled={!loading && !input.trim()}
+            title={loading ? '停止生成' : '发送 (Enter)'}
+            aria-label={loading ? '停止生成' : '发送'}
             className={`w-9 h-9 rounded-full flex items-center justify-center cursor-pointer transition ${
-              loading || !input.trim()
-                ? isDark ? "bg-gray-800 text-gray-600 cursor-not-allowed" : "bg-gray-100 text-gray-300 cursor-not-allowed"
-                : isDark ? "bg-blue-500 hover:bg-blue-400 text-white" : "bg-blue-600 hover:bg-blue-500 text-white shadow-sm"
+              loading
+                ? isDark ? "bg-red-500/90 hover:bg-red-500 text-white shadow-sm" : "bg-red-500 hover:bg-red-600 text-white shadow-sm"
+                : !input.trim()
+                  ? isDark ? "bg-gray-800 text-gray-600 cursor-not-allowed" : "bg-gray-100 text-gray-300 cursor-not-allowed"
+                  : isDark ? "bg-blue-500 hover:bg-blue-400 text-white" : "bg-blue-600 hover:bg-blue-500 text-white shadow-sm"
             }`}
-          >↑</button>
+          >{loading ? '■' : '↑'}</button>
         </div>
       </div>
     </div>
@@ -914,7 +1020,7 @@ function App() {
   if (page === 'auth') {
     return (
       <div className="flex items-center justify-center min-h-dvh bg-gray-50 dark:bg-gray-950">
-      <Toast message={toast} />
+      <Toast message={toast?.text ?? ''} />
         <div className="w-full max-w-sm mx-4">
           <div className="text-center mb-8">
             <p className="text-5xl mb-3">🧠</p>
@@ -1026,7 +1132,7 @@ function App() {
   if (page === 'hub') {
     return (
       <div className="relative flex flex-col min-h-dvh overflow-hidden bg-gradient-to-br from-blue-50 via-white to-purple-50 dark:from-gray-900 dark:via-gray-950 dark:to-gray-900">
-      <Toast message={toast} />
+      <Toast message={toast?.text ?? ''} />
         {/* 浮动装饰圆点 */}
         <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
           <div className="hub-blob absolute w-80 h-80 rounded-full bg-blue-200/50 dark:bg-blue-500/10" style={{ top: '6%', left: '8%' }} />
@@ -1091,7 +1197,7 @@ function App() {
               <span className="text-teal-500 opacity-0 group-hover:opacity-100 transition-opacity text-sm">进入 →</span>
             </div>
             <h2 className="mt-4 text-lg font-semibold text-gray-800 dark:text-gray-100">MBTI 性格测试</h2>
-            <p className="mt-1 text-xs text-gray-500 dark:text-gray-400 leading-relaxed">输入理想岗位 · 30 道选择题 · 测出你的 MBTI 并分析岗位适配度</p>
+            <p className="mt-1 text-xs text-gray-500 dark:text-gray-400 leading-relaxed">输入理想岗位 · 32 道选择题 · 测出你的 MBTI 并分析岗位适配度</p>
           </button>
 
           <button onClick={() => { setPage('dashboard'); fetchDashboard() }}
@@ -1116,7 +1222,7 @@ function App() {
     const progress = mbtiQuestions.length ? Math.round((mbtiIdx / mbtiQuestions.length) * 100) : 0
     return (
       <div className="relative flex flex-col min-h-dvh overflow-hidden bg-gradient-to-br from-teal-50 via-white to-blue-50 dark:from-gray-900 dark:via-gray-950 dark:to-gray-900">
-      <Toast message={toast} />
+      <Toast message={toast?.text ?? ''} />
         <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
           <div className="hub-blob absolute w-72 h-72 rounded-full bg-teal-200/40 dark:bg-teal-500/10" style={{ top: '8%', right: '6%' }} />
           <div className="hub-blob absolute w-64 h-64 rounded-full bg-blue-200/40 dark:bg-blue-500/10" style={{ bottom: '12%', left: '8%', animationDelay: '1.6s' }} />
@@ -1269,7 +1375,7 @@ function App() {
     ]
     return (
       <div className="relative flex flex-col min-h-dvh overflow-hidden bg-gradient-to-br from-blue-50 via-white to-purple-50 dark:from-gray-900 dark:via-gray-950 dark:to-gray-900">
-      <Toast message={toast} />
+      <Toast message={toast?.text ?? ''} />
         <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
           <div className="hub-blob absolute w-72 h-72 rounded-full bg-blue-200/40 dark:bg-blue-500/10" style={{ top: '8%', left: '6%' }} />
           <div className="hub-blob absolute w-64 h-64 rounded-full bg-purple-200/40 dark:bg-purple-500/10" style={{ bottom: '10%', right: '8%', animationDelay: '1.5s' }} />
@@ -1343,7 +1449,7 @@ function App() {
   if (page === 'profile') {
     return (
       <div className="flex flex-col h-dvh bg-gray-50 dark:bg-gray-950">
-      <Toast message={toast} />
+      <Toast message={toast?.text ?? ''} />
         <header className="shrink-0 border-b px-4 py-3 bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-800">
           <div className="max-w-3xl mx-auto flex items-center justify-between">
             <h1 className="text-lg font-semibold text-gray-800 dark:text-gray-100">个人中心</h1>
@@ -1420,7 +1526,7 @@ function App() {
   if (page === 'chat' && chatMode === 'interview') {
     return (
       <div className="flex h-dvh">
-      <Toast message={toast} />
+      <Toast message={toast?.text ?? ''} />
         <div className={`flex flex-col flex-1 ${isDark ? 'bg-gray-950 text-gray-100' : 'bg-gradient-to-br from-purple-50 via-white to-indigo-50 text-gray-800'}`}>
           <header className={`shrink-0 border-b px-4 py-3 ${isDark ? "border-gray-800" : "border-purple-200 bg-white/70"}`}>
             <div className="max-w-3xl mx-auto flex items-center justify-between">
@@ -1438,7 +1544,7 @@ function App() {
             modelProvider={modelProvider}
             isDark={isDark}
             onExit={() => setPage('hub')}
-            onToast={setToast}
+            onToast={showToast}
           />
         </div>
       </div>
@@ -1447,7 +1553,47 @@ function App() {
 
   return (
     <div className="flex h-dvh">
-  <Toast message={toast} />
+  <Toast message={toast?.text ?? ''} />
+      {/* 存笔记对话框：确认/修改标题与保存目录 */}
+      {noteDraft && (
+        <div className="fixed inset-0 z-[900] flex items-center justify-center bg-black/40" onClick={() => setNoteDraft(null)}>
+          <div
+            className={`w-80 rounded-2xl p-4 shadow-2xl ${isDark ? 'bg-gray-900 text-gray-100 border border-gray-700' : 'bg-white text-gray-800 border border-gray-200'}`}
+            onClick={(e) => e.stopPropagation()}>
+            <div className="text-sm font-semibold mb-3">💾 存为 Obsidian 笔记</div>
+            <label className="block text-xs text-gray-500 dark:text-gray-400 mb-1">标题（留空则取内容前 20 字）</label>
+            <input
+              ref={noteTitleRef}
+              defaultValue=""
+              placeholder="笔记标题"
+              className={`w-full mb-3 rounded-lg border px-2 py-1.5 text-sm outline-none focus:ring-1 focus:ring-teal-400 ${
+                isDark ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-300'
+              }`}
+            />
+            <label className="block text-xs text-gray-500 dark:text-gray-400 mb-1">保存目录（vault 内相对路径，可多级，如「学习/Python」）</label>
+            <input
+              ref={noteFolderRef}
+              defaultValue="工作台笔记"
+              placeholder="工作台笔记"
+              className={`w-full mb-4 rounded-lg border px-2 py-1.5 text-sm outline-none focus:ring-1 focus:ring-teal-400 ${
+                isDark ? 'bg-gray-800 border-gray-600' : 'bg-white border-gray-300'
+              }`}
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setNoteDraft(null)}
+                className={`text-sm px-3 py-1.5 rounded-lg cursor-pointer ${isDark ? 'bg-gray-800 hover:bg-gray-700' : 'bg-gray-100 hover:bg-gray-200'}`}>
+                取消
+              </button>
+              <button
+                onClick={() => saveAsNote(noteDraft.content, noteTitleRef.current?.value ?? '', noteFolderRef.current?.value ?? '')}
+                className="text-sm px-3 py-1.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-white cursor-pointer">
+                保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {/* 侧边栏 - 历史会话 */}
       <aside className={`${showSidebar ? "w-60" : "w-0"} flex-shrink-0 transition-all duration-200 overflow-hidden border-r ${isDark ? "border-gray-800 bg-gray-900" : "border-gray-200 bg-gray-50"}`}>
         <div className="flex flex-col h-full">
@@ -1527,7 +1673,7 @@ function App() {
                             className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
                           >📝 保存到笔记</button>
                           <button
-                            onClick={(e) => { e.stopPropagation(); setMenuFor(null); deleteSession(s.session_id) }}
+                            onClick={(e) => { e.stopPropagation(); setMenuFor(null); setConfirmDeleteFor(s.session_id) }}
                             className="w-full text-left px-3 py-1.5 text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30 cursor-pointer"
                           >🗑️ 删除会话</button>
                         </div>
@@ -1571,6 +1717,15 @@ function App() {
             >
               {MODE_PILLS[chatMode].icon} {MODE_PILLS[chatMode].label}
             </button>
+            {/* 当前模型 chip（模型切换器藏在头像菜单里，这里给一个显眼入口） */}
+            <button
+              onClick={() => setUserMenuOpen(true)}
+              title="当前模型 · 点击打开模型切换"
+              className={`hidden sm:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium cursor-pointer transition ${isDark ? 'bg-teal-500/15 text-teal-300 hover:bg-teal-500/25' : 'bg-teal-50 text-teal-700 hover:bg-teal-100'}`}
+            >
+              🧠 {MODEL_INFO[modelProvider]?.label || '模型'}
+              {modelName ? ` · ${modelName}` : ''}
+            </button>
           </div>
 
           {/* 右：文字按钮 + 用户头像菜单 */}
@@ -1612,9 +1767,9 @@ function App() {
                           setModelProvider(val)
                           setModelName('') // 切厂商后型号回到该厂商默认
                           if (!modelEffective[val]) {
-                            setToast(`${MODEL_INFO[val].label} 未配置密钥，将使用 DeepSeek 兜底回答`)
+                            showToast(`${MODEL_INFO[val].label} 未配置密钥，将使用 DeepSeek 兜底回答`)
                           } else {
-                            setToast(`已切换到 ${MODEL_INFO[val].label} · ${MODEL_INFO[val].role}`)
+                            showToast(`已切换到 ${MODEL_INFO[val].label} · ${MODEL_INFO[val].role}`)
                           }
                           setUserMenuOpen(false)
                         }}
@@ -1741,7 +1896,10 @@ function App() {
             </div>
           )}
 
-          {messages.map((msg, i) => (
+          {messages.map((msg, i) => {
+            // 空的 assistant 占位气泡不渲染：流式开始前由下方加载点代替
+            if (msg.role === 'assistant' && !msg.content) return null
+            return (
             <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
               <div className={`group max-w-[85%] rounded-2xl px-4 py-3 leading-relaxed text-[15px] ${
                 msg.role === 'user'
@@ -1759,21 +1917,22 @@ function App() {
                   <div className="absolute -top-1 -right-1 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
                     {msg.role === 'assistant' && chatMode === 'workspace' && (
                       <button
-                        onClick={() => saveAsNote(msg.content)}
+                        onClick={() => setNoteDraft({ content: msg.content })}
                         className="text-xs bg-teal-500 hover:bg-teal-400 text-white rounded px-1.5 py-0.5 cursor-pointer"
                         title="存为 Obsidian 笔记">存笔记</button>
                     )}
                     <button
-                      onClick={() => navigator.clipboard.writeText(msg.content)}
+                      onClick={() => copyText(msg.content)}
                       className="text-xs bg-gray-300 hover:bg-gray-400 text-gray-700 rounded px-1.5 py-0.5 cursor-pointer"
                       title="复制">复制</button>
                   </div>
                 </div>
               </div>
             </div>
-          ))}
+            )
+          })}
 
-          {loading && (
+          {showTypingDots && (
             <div className="flex justify-start">
               <div className={`rounded-2xl rounded-bl-md px-4 py-3 ${isDark ? "bg-gray-800" : "bg-gray-100"}`}>
                 <span className="inline-flex gap-1">
@@ -1824,8 +1983,10 @@ function App() {
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-sm font-medium">{info.label} · {info.role}</span>
                     {configuredProviders.includes(key)
-                      ? <span className="text-xs text-green-500">已配置</span>
-                      : <span className="text-xs text-gray-400">未配置</span>}
+                      ? <span className="text-xs text-green-500">已配置（你的 Key）</span>
+                      : modelEffective[key]
+                        ? <span className="text-xs text-blue-400">走全局 Key（可用）</span>
+                        : <span className="text-xs text-gray-400">未配置</span>}
                   </div>
                   <input
                     type="password"
@@ -1853,6 +2014,34 @@ function App() {
                 disabled={keySaving}
                 className="text-sm px-3 py-1.5 rounded-md bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-40 cursor-pointer"
               >{keySaving ? '保存中...' : '保存'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 删除会话二次确认弹窗（删除不可恢复，菜单里点删除先弹这里） */}
+      {confirmDeleteFor && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setConfirmDeleteFor(null)}
+        >
+          <div
+            className={`w-full max-w-sm rounded-2xl shadow-xl ${isDark ? "bg-gray-900 text-gray-100" : "bg-white text-gray-800"} p-5`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="text-base font-semibold mb-2">删除会话</h2>
+            <p className={`text-sm mb-4 ${isDark ? "text-gray-400" : "text-gray-500"}`}>
+              将删除「{sessions.find((s: any) => s.session_id === confirmDeleteFor)?.label || '新对话'}」及其全部消息，此操作不可恢复。
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setConfirmDeleteFor(null)}
+                className="text-sm px-3 py-1.5 rounded-md border border-gray-300 text-gray-500 cursor-pointer"
+              >取消</button>
+              <button
+                onClick={() => { const sid = confirmDeleteFor; setConfirmDeleteFor(null); deleteSession(sid) }}
+                className="text-sm px-3 py-1.5 rounded-md bg-red-500 text-white hover:bg-red-600 cursor-pointer"
+              >删除</button>
             </div>
           </div>
         </div>
