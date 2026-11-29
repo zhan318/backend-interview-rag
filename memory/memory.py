@@ -140,6 +140,18 @@ class Memory:
                     FOREIGN KEY (user_id) REFERENCES users(id)
                 )
             """)
+            # 消息反馈表（点赞/点踩：一线数据回流，点踩样本可进评测 golden set）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS message_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    session_id TEXT NOT NULL,
+                    message_id INTEGER NOT NULL UNIQUE,   -- 一条消息一条反馈，重复提交视为改评
+                    rating TEXT NOT NULL CHECK (rating IN ('up', 'down')),
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (user_id) REFERENCES users(id)
+                )
+            """)
             conn.commit()
 
     def save_message(self, session_id: str, role: str, content: str):
@@ -214,6 +226,62 @@ class Memory:
                 {"id": r[0], "role": r[1], "content": r[2]}
                 for r in cursor.fetchall()
             ]
+
+    def load_history_with_ids(self, session_id: str, limit: int = 200) -> list[dict]:
+        """获取最近 limit 条消息（含消息 id，供前端点赞/点踩定位）。"""
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, role, content FROM conversations"
+                " WHERE session_id = ? AND role IN ('user', 'assistant')"
+                " ORDER BY id DESC LIMIT ?",
+                (session_id, limit)
+            )
+            rows = cursor.fetchall()
+            return [{"id": r[0], "role": r[1], "content": r[2]} for r in rows[::-1]]
+
+    # ========== 消息反馈（点赞/点踩） ==========
+
+    def save_message_feedback(self, user_id: int, session_id: str, message_id: int, rating: str) -> bool:
+        """记录/更新一条消息的反馈。
+
+        校验消息必须属于该会话且为 assistant 角色；重复提交为改评（upsert）。
+        Returns:
+            False = 消息不存在/不属于该会话/评分非法
+        """
+        if rating not in ("up", "down"):
+            return False
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT 1 FROM conversations WHERE id = ? AND session_id = ? AND role = 'assistant'",
+                (message_id, session_id),
+            )
+            if cursor.fetchone() is None:
+                return False
+            cursor.execute(
+                """
+                INSERT INTO message_feedback (user_id, session_id, message_id, rating)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    rating = excluded.rating,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (user_id, session_id, message_id, rating),
+            )
+            conn.commit()
+        return True
+
+    def get_feedback_by_session(self, session_id: str) -> dict[int, str]:
+        """返回该会话的 {message_id: rating}，供历史接口回填。"""
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT message_id, rating FROM message_feedback WHERE session_id = ?",
+                (session_id,),
+            )
+            return {r[0]: r[1] for r in cursor.fetchall()}
 
     def get_session_summary(self, session_id: str) -> dict | None:
         """获取会话摘要，返回 {"summary": str, "compressed_until_id": int} 或 None"""

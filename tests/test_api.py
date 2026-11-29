@@ -348,6 +348,70 @@ class TestKnowledge:
 
 
 # ═══════════════════════════════════════════
+#  消息反馈（点赞/点踩）
+# ═══════════════════════════════════════════
+
+
+class TestFeedback:
+    def _assistant_message_id(self, sid: str) -> int:
+        """直接落一条 assistant 消息，返回其 id"""
+        api.memory.save_message(sid, "assistant", "这是一条回答")
+        with api.memory._connect() as conn:
+            return conn.execute("SELECT MAX(id) FROM conversations").fetchone()[0]
+
+    def test_rate_and_reflect_in_history(self, client, user):
+        sid = client.post("/user/sessions", headers=user["headers"]).json()["session_id"]
+        mid = self._assistant_message_id(sid)
+        resp = client.post(
+            "/chat/feedback",
+            json={"session_id": sid, "message_id": mid, "rating": "up"},
+            headers=user["headers"],
+        )
+        assert resp.status_code == 200
+        # 历史接口回填 rating（前端恢复按钮状态的数据源）
+        msgs = client.get(f"/user/sessions/{sid}/messages", headers=user["headers"]).json()["messages"]
+        target = next(m for m in msgs if m["id"] == mid)
+        assert target["rating"] == "up"
+
+    def test_change_rating_upserts(self, client, user):
+        sid = client.post("/user/sessions", headers=user["headers"]).json()["session_id"]
+        mid = self._assistant_message_id(sid)
+        client.post("/chat/feedback", json={"session_id": sid, "message_id": mid, "rating": "up"}, headers=user["headers"])
+        resp = client.post("/chat/feedback", json={"session_id": sid, "message_id": mid, "rating": "down"}, headers=user["headers"])
+        assert resp.status_code == 200
+        msgs = client.get(f"/user/sessions/{sid}/messages", headers=user["headers"]).json()["messages"]
+        assert next(m for m in msgs if m["id"] == mid)["rating"] == "down"
+
+    def test_rejects_invalid_rating(self, client, user):
+        sid = client.post("/user/sessions", headers=user["headers"]).json()["session_id"]
+        mid = self._assistant_message_id(sid)
+        resp = client.post(
+            "/chat/feedback",
+            json={"session_id": sid, "message_id": mid, "rating": "meh"},
+            headers=user["headers"],
+        )
+        assert resp.status_code == 400
+
+    def test_rejects_foreign_session(self, client, register_user):
+        alice = register_user("alice")
+        bob = register_user("bob")
+        sid = client.post("/user/sessions", headers=alice["headers"]).json()["session_id"]
+        mid = self._assistant_message_id(sid)
+        resp = client.post(
+            "/chat/feedback",
+            json={"session_id": sid, "message_id": mid, "rating": "up"},
+            headers=bob["headers"],
+        )
+        assert resp.status_code == 404
+
+    def test_requires_auth(self, client):
+        assert client.post(
+            "/chat/feedback",
+            json={"session_id": "s", "message_id": 1, "rating": "up"},
+        ).status_code == 401
+
+
+# ═══════════════════════════════════════════
 #  MBTI
 # ═══════════════════════════════════════════
 

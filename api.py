@@ -438,6 +438,13 @@ class NoteSaveRequest(BaseModel):
     folder: str = ""
 
 
+class FeedbackRequest(BaseModel):
+    """消息点赞/点踩请求"""
+    session_id: str
+    message_id: int
+    rating: str  # 'up' | 'down'
+
+
 class SessionUpdateRequest(BaseModel):
     label: str
 
@@ -926,11 +933,19 @@ async def update_session(session_id: str, request: SessionUpdateRequest,
 
 @app.get("/user/sessions/{session_id}/messages")
 async def get_session_messages(session_id: str, limit: int = 200, user_id: int = Depends(get_current_user)):
-    """获取指定会话的历史消息（已验证归属，防越权）"""
+    """获取指定会话的历史消息（已验证归属，防越权）。
+
+    每条消息带 id（前端点赞/点踩定位用）与 rating（该用户已提交的反馈，未评价为 null）。
+    """
     history = auth_get_session_history(user_id, session_id, limit=limit)
     if history is None:
         raise HTTPException(status_code=404, detail="会话不存在或不属于当前用户")
-    return {"session_id": session_id, "messages": history}
+    feedback = memory.get_feedback_by_session(session_id)
+    messages = [
+        {**m, "rating": feedback.get(m["id"])}
+        for m in memory.load_history_with_ids(session_id, limit=limit)
+    ]
+    return {"session_id": session_id, "messages": messages}
 
 
 @app.get("/")
@@ -1166,6 +1181,20 @@ async def chat_stream_endpoint(request: ChatRequest, user_id: int = Depends(get_
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.post("/chat/feedback")
+async def chat_feedback(request: FeedbackRequest, user_id: int = Depends(get_current_user)):
+    """消息点赞/点踩（一线反馈回流；一条消息一条反馈，重复提交视为改评）"""
+    if request.rating not in ("up", "down"):
+        raise HTTPException(status_code=400, detail="rating 只支持 up / down")
+    # 会话归属校验（与历史消息接口同标准，防跨用户/跨会话写反馈）
+    if auth_get_session_history(user_id, request.session_id, limit=1) is None:
+        raise HTTPException(status_code=404, detail="会话不存在或不属于当前用户")
+    ok = memory.save_message_feedback(user_id, request.session_id, request.message_id, request.rating)
+    if not ok:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    return {"ok": True, "message_id": request.message_id, "rating": request.rating}
 
 
 # ═══════════════════════════════════════════

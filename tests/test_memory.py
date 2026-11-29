@@ -122,3 +122,30 @@ def test_delete_session_removes_summary(memory):
     memory.save_session_summary("s1", "摘要", 1)
     memory.delete_session("s1")
     assert memory.get_session_summary("s1") is None
+
+
+# ── 消息反馈（点赞/点踩） ──
+
+def test_message_feedback_upsert_and_validate(memory):
+    memory.save_message("s1", "assistant", "回答内容")
+    with memory._connect() as conn:
+        mid = conn.execute("SELECT MAX(id) FROM conversations").fetchone()[0]
+
+    assert memory.save_message_feedback(1, "s1", mid, "up") is True
+    assert memory.get_feedback_by_session("s1") == {mid: "up"}
+
+    # 重复提交视为改评（upsert）
+    assert memory.save_message_feedback(1, "s1", mid, "down") is True
+    assert memory.get_feedback_by_session("s1") == {mid: "down"}
+
+    # 非法评分 / 消息不属于该会话 / user 消息一律拒绝
+    assert memory.save_message_feedback(1, "s1", mid, "meh") is False
+    assert memory.save_message_feedback(1, "s2", mid, "up") is False
+
+
+def test_message_feedback_rejects_user_role(memory):
+    """只允许给 assistant 消息评分（用户自己的话没有评价意义）"""
+    memory.save_message("s1", "user", "我的提问")
+    with memory._connect() as conn:
+        mid = conn.execute("SELECT MAX(id) FROM conversations").fetchone()[0]
+    assert memory.save_message_feedback(1, "s1", mid, "up") is False

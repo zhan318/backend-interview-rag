@@ -8,6 +8,9 @@ import { apiFetch, streamChat } from './api'
 interface Message {
   role: 'user' | 'assistant'
   content: string
+  // 服务端消息 id（点赞/点踩定位用）；流式刚发出的消息要等静默刷新历史后才有
+  id?: number
+  rating?: 'up' | 'down' | null
 }
 
 // MBTI 16 型一句话描述
@@ -570,8 +573,8 @@ function App() {
   }
 
   // 拉取指定会话的历史消息
-  const fetchMessages = async (sid: string) => {
-    setHistoryLoading(true)
+  const fetchMessages = async (sid: string, silent = false) => {
+    if (!silent) setHistoryLoading(true)
     try {
       const res = await apiFetch(`${apiBase}/user/sessions/${sid}/messages?limit=200`, { headers: authHeaders() })
       if (res.ok) {
@@ -587,9 +590,9 @@ function App() {
         setMessages([])
       }
     } catch {
-      setMessages([])
+      if (!silent) setMessages([])
     } finally {
-      setHistoryLoading(false)
+      if (!silent) setHistoryLoading(false)
     }
   }
 
@@ -892,6 +895,8 @@ function App() {
         },
         abort.signal,
       )
+      // 静默刷新历史：流式消息此刻才落库，刷新拿到服务端消息 id/评价状态（点赞点踩需要）
+      await fetchMessages(sid, true)
       // 刷新会话列表（更新预览文字）；后端智能标题为异步生成且可能较慢，错开多次刷新兜底
       await refreshPreservingTitle(sid)
       setTimeout(() => refreshPreservingTitle(sid), 3000)
@@ -926,6 +931,30 @@ function App() {
   // 停止生成：中断当前流式请求（已生成的部分内容保留在气泡里）
   const stopGeneration = () => {
     chatAbortRef.current?.abort()
+  }
+
+  // 消息点赞/点踩：乐观更新本地状态，失败回滚（反馈数据回流评测用）
+  const rateMessage = async (idx: number, rating: 'up' | 'down') => {
+    const msg = messages[idx]
+    if (!msg?.id) {
+      showToast('该消息暂不支持评价')
+      return
+    }
+    const prevRating = msg.rating ?? null
+    setMessages((prev) => prev.map((m, i) => (i === idx ? { ...m, rating } : m)))
+    try {
+      const res = await apiFetch(`${apiBase}/chat/feedback`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ session_id: sessionId, message_id: msg.id, rating }),
+      })
+      if (res.status === 401) { clearAuth(); throw new Error('登录已过期') }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      showToast(rating === 'up' ? '感谢反馈' : '已记录，我们会改进')
+    } catch (e: any) {
+      setMessages((prev) => prev.map((m, i) => (i === idx ? { ...m, rating: prevRating } : m)))
+      showToast(e?.message === '登录已过期' ? e.message : '反馈失败，请重试')
+    }
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -1920,6 +1949,26 @@ function App() {
                         onClick={() => setNoteDraft({ content: msg.content })}
                         className="text-xs bg-teal-500 hover:bg-teal-400 text-white rounded px-1.5 py-0.5 cursor-pointer"
                         title="存为 Obsidian 笔记">存笔记</button>
+                    )}
+                    {msg.role === 'assistant' && msg.id && (
+                      <>
+                        <button
+                          onClick={() => rateMessage(i, 'up')}
+                          className={`text-xs rounded px-1 py-0.5 cursor-pointer transition ${
+                            msg.rating === 'up'
+                              ? 'bg-green-500 text-white'
+                              : isDark ? 'bg-gray-600 hover:bg-gray-500 text-gray-100' : 'bg-gray-200 hover:bg-gray-300 text-gray-700'
+                          }`}
+                          title="有帮助">👍</button>
+                        <button
+                          onClick={() => rateMessage(i, 'down')}
+                          className={`text-xs rounded px-1 py-0.5 cursor-pointer transition ${
+                            msg.rating === 'down'
+                              ? 'bg-red-500 text-white'
+                              : isDark ? 'bg-gray-600 hover:bg-gray-500 text-gray-100' : 'bg-gray-200 hover:bg-gray-300 text-gray-700'
+                          }`}
+                          title="没帮助">👎</button>
+                      </>
                     )}
                     <button
                       onClick={() => copyText(msg.content)}
