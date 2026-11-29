@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import Markdown from './markdown'
-import { apiFetch } from './api'
+import { apiFetch, CHAT_TIMEOUT } from './api'
 
 interface InterviewExamProps {
   apiBase: string
@@ -62,7 +62,7 @@ export default function InterviewExam({ apiBase, authHeaders, modelProvider, isD
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({ message: t, session_id: sid, model_provider: modelProvider, mode: 'interview' }),
-      })
+      }, CHAT_TIMEOUT)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
       setCurrentQuestion(data.reply || '（未获取到题目）')
@@ -86,20 +86,23 @@ export default function InterviewExam({ apiBase, authHeaders, modelProvider, isD
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({ message: a, session_id: sessionId, model_provider: modelProvider, mode: 'interview' }),
-      })
+      }, CHAT_TIMEOUT)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
-      const feedback = data.reply || '（未获取到点评）'
+      const fullReply = data.reply || '（未获取到点评）'
+
+      // 回复结构 = 点评 + "---" + 系统自动出的下一题（Agent 侧拼装）
+      // 按分隔符拆开：点评面板只显示点评，题目面板只显示下一题
+      const parts = fullReply.split('\n---\n')
+      const feedbackPart = (parts[0] || fullReply).trim() || '（本轮无点评）'
+      const questionPart = (parts.length > 1 ? parts.slice(1).join('\n---\n') : fullReply).trim()
 
       // 记录本轮问答（当前题 + 回答 + 点评）
-      const newQA = [...qaList, { question: q, answer: a, feedback }]
+      const newQA = [...qaList, { question: q, answer: a, feedback: feedbackPart }]
       setQaList(newQA)
-      setLastFeedback(feedback)
+      setLastFeedback(feedbackPart)
       setAnswer('')
-
-      // 下一题：从点评里取（点评最后通常带下一题）
-      // 简单处理：把点评作为"反馈 + 下一题"整体展示，下一题由 LLM 出在点评末尾
-      setCurrentQuestion(feedback)
+      setCurrentQuestion(questionPart)
 
       // 答满 N 题 → 自动结束
       if (newQA.length >= totalQuestions) {

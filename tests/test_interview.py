@@ -135,3 +135,92 @@ def test_weakness_overwrites_file(tmp_path, monkeypatch):
     # 覆盖更新：最终内容是最新一版，且只有一个文件
     assert "第 2 版画像" in content
     assert "第 1 版画像" not in content
+
+
+# ── mock_interview 题库外主题的 LLM 兜底 ──
+
+LLM_QUESTIONS_TEXT = "\n".join(
+    f"{i}. 测试方法{i}：{'黑盒' if i % 2 else '白盒'}测试适合什么场景？"
+    for i in range(1, 11)
+)
+
+
+def _setup_empty_bank(tmp_path, monkeypatch):
+    """指向一个空 vault（无 AI学习/疑难总结），模拟「题库没有该主题」"""
+    monkeypatch.setattr("config.OBSIDIAN_VAULT_DIR", str(tmp_path))
+    from tools.mock_interview import _generated_cache
+    _generated_cache.clear()
+
+
+def test_mock_interview_falls_back_to_llm_questions(tmp_path, monkeypatch):
+    _setup_empty_bank(tmp_path, monkeypatch)
+    calls = {"n": 0}
+
+    def fake_chat(messages, **kwargs):
+        calls["n"] += 1
+        return _fake_chat_response(LLM_QUESTIONS_TEXT)
+
+    monkeypatch.setattr("chatbot.chatbot.chat", fake_chat)
+
+    from tools.mock_interview import mock_interview
+
+    r1 = mock_interview("软件测试", 0)
+    assert calls["n"] == 1
+    assert "第 1 题 / 共 10 题" in r1
+    assert "模型生成" in r1            # 主题标注来源
+    assert "非来自你的笔记" in r1      # 首题带 provenance 提示
+    assert "黑盒" in r1 or "白盒" in r1
+
+    # 同主题第 2 题：走缓存，不再调用 LLM
+    r2 = mock_interview("软件测试", 1)
+    assert calls["n"] == 1
+    assert "第 2 题 / 共 10 题" in r2
+    assert "非来自你的笔记" not in r2  # provenance 只在第 1 题提示
+
+    # 超出题数：提示答完并列出可回退的主题
+    r11 = mock_interview("软件测试", 10)
+    assert calls["n"] == 1
+    assert "已答完" in r11
+
+
+def test_mock_interview_llm_failure_lists_topics(tmp_path, monkeypatch):
+    _setup_empty_bank(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "chatbot.chatbot.chat",
+        lambda messages, **kwargs: (_ for _ in ()).throw(RuntimeError("LLM 挂了")),
+    )
+
+    from tools.mock_interview import mock_interview
+
+    r = mock_interview("软件测试", 0)
+    assert "未找到与「软件测试」相关的主题" in r
+    assert "模型出题不可用" in r
+
+
+def test_mock_interview_bank_topic_does_not_call_llm(tmp_path, monkeypatch):
+    # 题库有该主题：直接用笔记题库，不触发 LLM
+    quiz_dir = tmp_path / "AI学习" / "疑难总结"
+    quiz_dir.mkdir(parents=True)
+    (quiz_dir / "Python.md").write_text(
+        "# Python 疑难总结\n\n## GIL 与并发\n- GIL 是什么？它对多线程有什么影响？\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("config.OBSIDIAN_VAULT_DIR", str(tmp_path))
+    from tools.mock_interview import _generated_cache
+    _generated_cache.clear()
+
+    llm_calls = {"n": 0}
+
+    def fake_chat(messages, **kwargs):
+        llm_calls["n"] += 1
+        return _fake_chat_response(LLM_QUESTIONS_TEXT)
+
+    monkeypatch.setattr("chatbot.chatbot.chat", fake_chat)
+
+    from tools.mock_interview import mock_interview
+
+    r = mock_interview("GIL", 0)
+    assert llm_calls["n"] == 0
+    assert "第 1 题" in r
+    assert "GIL 是什么" in r
+    assert "模型生成" not in r  # 笔记题库不带「模型生成」标注
