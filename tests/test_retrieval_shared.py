@@ -10,6 +10,7 @@ import pytest
 from langchain_core.documents import Document
 
 from knowledge import pipeline
+from knowledge.config import config
 from knowledge.hybrid import invalidate_bm25
 
 
@@ -186,3 +187,25 @@ def test_where_no_match_returns_empty(kb_store, monkeypatch):
         "堆排序", "fake_collection", where={"doc_id": "不存在"}
     )
     assert dense == [] and bm25 == [] and merged == []
+
+
+# ── 5.4：查询级缓存接线 ──
+
+def test_retrieve_cache_hit_skips_store(kb_store, monkeypatch):
+    """相同 (collection, question, k, where) 在 TTL 内复用结果，不再触达向量库"""
+    from knowledge.retrieval_cache import get_retrieval_cache
+
+    monkeypatch.setattr(config, "RETRIEVE_CACHE_TTL", 300)
+    get_retrieval_cache().clear()
+    monkeypatch.setattr(
+        "knowledge.reranker.rerank_guarded",
+        lambda q, cands, top_n, threshold: cands[:top_n],
+    )
+
+    pipeline.retrieve("快速排序", "c1")
+    n1 = len(kb_store.search_where)
+    pipeline.retrieve("快速排序", "c1")
+    assert len(kb_store.search_where) == n1            # 命中缓存，未触达向量库
+    pipeline.retrieve("快速排序", "c1", where={"doc_id": "b"})
+    assert len(kb_store.search_where) == n1 + 1        # where 进 key → 未命中
+    get_retrieval_cache().clear()

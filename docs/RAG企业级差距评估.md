@@ -415,8 +415,27 @@ connector、ACL 同步、多租户、分布式向量库。面试能讲清两个�
 | 4.7 生成层可信约束 | ◐ 大半落地 | 71ad5c2：引用合法性校验（utils/citations.py，全出口清洗 + rag_citation_dropped_total 指标）+ 间接提示注入防护（RAG_PROMPT / Agent 资料边界声明）；运行时 faithfulness/NLI 复核未做（LLM-as-a-Judge 在评测层已有） |
 | 4.4 元数据过滤 / ACL（B2） | ◐ 部分落地 | 范围过滤检索已通：检索层 `where=` pre-filter（dense 侧 Chroma 原生过滤、BM25 侧先滤后融），两个检索工具支持按笔记/文档限定（test_tool_filters.py 锁死）；租户隔离与 ACL 同步未做 |
 | 4.5 任务队列 / 蓝绿索引 | ❌ 未修 | 企业特性，按第七节方案 C 口径只补认知 |
-| 5.2 / 5.3 / 5.4 查询改写 / 多样性 / 缓存 | ❌ 未修 | 待做 |
+| 5.2 查询自包含 | ◐ prompt 层 | Agent 检索 query 必须自包含（指代补全），检索层看到的是补全后的问题；独立 LLM 改写 / 多查询 / HyDE 未做 |
+| 5.3 多样性截选 | ✅ 已修 | diversify_by_doc：top_k 内每篇文档最多 1 条（名额不满放宽补齐），精排 top_n 扩到 3 倍留截选池 |
+| 5.4 检索结果缓存 | ✅ 已修 | retrieval_cache（LRU+TTL+按库失效），索引变更统一失效点invalidate_retrieval_caches；TTL=0 全关（测试默认关） |
 
 > 对账时点 2026-11-30。已修项均有测试锁定：`tests/test_doc_registry.py`（12 例）、
 > `tests/test_retrieval_shared.py`（4 例）、`tests/test_api.py::TestKnowledge`（上传安全 + 文档管理）。
 > 注意：`RERANK_THRESHOLD=0.2` 在 Obsidian 语料校准，上传文档语料扩大后需按第五节口径重校。
+
+### 5.x 落地时的评测回归记录（2026-11-30）
+
+`eval_retrieval.py` 对照跑（各轮 timeout=120s）：
+
+| 配置 | 最终命中率 | not_in_kb 检出 | 结论 |
+|---|---|---|---|
+| 多样性开（MAX_PER_DOC=1） | 61.9%（13/21） | 1/4 | 本轮部分查询精排超时降级 |
+| 多样性关（MAX_PER_DOC=0，等价改动前） | 61.9%（13/21） | 1/4 | 0 降级，结果相同 |
+
+两个结论：
+1. **61.9% vs 2026-11-27 基线 71.4% 是语料漂移**（vault 此后新增/变更了笔记，自动写入的
+   每日疑难总结干扰 direct 类查询），与 5.3 改动无关——多样性对 doc 级命中率中性。
+2. **`RERANK_TIMEOUT=15s` 在当前机器负载下 flaky**（实测精排 14.6s，压线）。降级路径返回
+   RRF 原顺序、不过阈值，not_in_kb 会漏进上下文（信任问题）。两个后续动作：
+   - 按当前语料重新校准 `RERANK_THRESHOLD`（1/4 检出那条的精排分数 ≥0.2，阈值失效）；
+   - 评估「降级路径返回空 vs 返回 RRF 顺序」的语义取舍——可用性与拒答严格性的 trade-off。

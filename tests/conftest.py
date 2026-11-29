@@ -42,6 +42,16 @@ _CLEANUP_ORDER = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _disable_retrieval_cache(monkeypatch):
+    """检索结果缓存默认关闭：缓存是进程级单例，测试间共享会串味
+    （各测试用不同的替身向量库，相同 (question, k) 会命中上一场测试的结果）。
+    需要测缓存行为的用例自行 monkeypatch TTL 并清理。"""
+    from knowledge.config import config as kbconfig
+
+    monkeypatch.setattr(kbconfig, "RETRIEVE_CACHE_TTL", 0)
+
+
 @pytest.fixture
 def memory(tmp_path):
     """返回一个使用临时数据库的 Memory 实例（测试间互不污染）。

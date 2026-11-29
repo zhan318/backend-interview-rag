@@ -147,7 +147,7 @@ def test_retrieve_obsidian_uses_guarded_rerank(monkeypatch):
     dense, bm25, merged = pipeline.retrieve_obsidian("问题", k=2)
 
     assert called, "retrieve_obsidian 必须调用 rerank_guarded"
-    assert called["args"][2] == 2
+    assert called["args"][2] == 2 * 3, "top_n 是 top_k 的 3 倍（给多样性截选留池子，评估 5.3）"
     assert merged == docs[:2]
     assert len(dense) == len(docs) and len(bm25) == len(docs)
 

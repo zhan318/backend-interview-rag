@@ -109,6 +109,39 @@ def fuse_documents(*doc_lists, k: int = RRF_K, top_n=None):
     return [doc_by_content[key] for key, _ in merged]
 
 
+def diversify_by_doc(ranked: list, top_k: int, max_per_doc: int = 1) -> list:
+    """按文档多样性截选（评估报告 5.3）：前 top_k 里每篇文档最多 max_per_doc 条。
+
+    防「top3 全是同一篇笔记的相邻块」：同一文档的相邻切片内容高度冗余，
+    会把其它文档的候选挤出上下文，生成信息量随之下降。
+
+    两轮截选：先按 max_per_doc 收集；名额不满（如语料只有单篇文档）时放宽上限
+    补齐——排序始终按传入顺序，不因多样性重排。doc_id 缺失退回 source 分组。
+    max_per_doc <= 0 视为关闭多样性约束。
+    """
+    if not ranked or top_k <= 0:
+        return list(ranked)
+    if max_per_doc <= 0:
+        return list(ranked)[:top_k]
+
+    def _pick(cap: int) -> list:
+        counts: dict = {}
+        out: list = []
+        for d in ranked:
+            meta = d.metadata or {}
+            key = meta.get("doc_id") or meta.get("source") or id(d)
+            if counts.get(key, 0) >= cap:
+                continue
+            out.append(d)
+            counts[key] = counts.get(key, 0) + 1
+            if len(out) >= top_k:
+                break
+        return out
+
+    out = _pick(max_per_doc)
+    return out if len(out) >= top_k else _pick(top_k)
+
+
 class BM25Retriever:
     """从向量库懒加载全部 chunk 构建 BM25 语料，内存缓存。"""
 

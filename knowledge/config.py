@@ -43,6 +43,14 @@ class KnowledgeConfig:
     # ⚠️ 换语料 / 换精排模型 / 扩充评测集后必须重新校准，不要直接沿用。
     # ⚠️ RERANK_ENABLED=false 或精排模型加载失败时不做此判定（降级模式的固有代价）。
     RERANK_THRESHOLD: float = float(os.getenv("KNOWLEDGE_RERANK_THRESHOLD", "0.2"))
+    # 每篇文档在最终上下文（top_k）中最多占几条切片：防同一篇笔记的相邻块
+    # 占满上下文、挤掉其它文档（评估报告 5.3）。名额不满时自动放宽补齐，
+    # 单文档语料不受影响；0 关闭多样性约束。
+    RETRIEVE_MAX_PER_DOC: int = int(os.getenv("KNOWLEDGE_RETRIEVE_MAX_PER_DOC", "1"))
+    # 查询级检索结果缓存 TTL（秒，评估报告 5.4）：相同 (collection, query, k, where)
+    # 在窗口内复用检索结果（跳过编码 + 精排，单次精排实测 ~6.4s）。
+    # 索引变更时主动失效（invalidate_retrieval_caches），TTL 兜底防漏；0 关闭。
+    RETRIEVE_CACHE_TTL: int = int(os.getenv("KNOWLEDGE_RETRIEVE_CACHE_TTL", "300"))
 
     # ── 精排过载保护（企业级必备：过载可降级，而不是把线程池/CPU 打满卡死）──
     # 同时执行的精排任务上限。精排是 CPU 密集（单次 20 候选 × 500 字 ≈ 6.4s），

@@ -205,3 +205,14 @@ def test_index_cleans_legacy_chunks_without_doc_id(kb_env):
     assert "legacy_uuid_1" not in store.items
     # 存量清掉后只剩带确定性 id 的新切片，可参与后续增量对比
     assert all(m["metadata"].get("doc_id") for m in store.items.values())
+
+
+def test_index_invalidates_retrieval_cache(kb_env, monkeypatch):
+    """索引变更必须触发统一失效（BM25 + 查询级缓存同时机），否则旧索引进场漏给用户"""
+    called = []
+    monkeypatch.setattr("knowledge.pipeline.invalidate_retrieval_caches",
+                        lambda col=None: called.append(col))
+    docs_dir, store = kb_env
+    _write_doc(docs_dir, "a.md", "# A\n内容。")
+    pipeline.index_documents()
+    assert called == [config.COLLECTION_NAME]

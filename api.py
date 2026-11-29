@@ -1287,7 +1287,7 @@ async def delete_knowledge_document(doc_id: str, user_id: int = Depends(get_curr
     登记表是账本，向量库是事实来源——即使登记行缺失，仍按 doc_id 清理向量残留。
     """
     # chromadb / BM25 为重模块，与既有端点一致保持延迟导入
-    from knowledge.hybrid import invalidate_bm25
+    from knowledge.pipeline import invalidate_retrieval_caches
     from knowledge.vector_store import get_vector_store
 
     registry = DocRegistry()
@@ -1303,7 +1303,7 @@ async def delete_knowledge_document(doc_id: str, user_id: int = Depends(get_curr
     ]
     if stale_ids:
         store.delete(stale_ids)
-        invalidate_bm25(kb_config.COLLECTION_NAME)
+        invalidate_retrieval_caches(kb_config.COLLECTION_NAME)
 
     if record is None:
         if stale_ids:

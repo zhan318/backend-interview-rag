@@ -151,7 +151,7 @@ def index_documents(doc_dir: str | None = None) -> int:
         ids = existing.get("ids", []) or []
         if ids:
             store.delete(ids)
-            invalidate_bm25(config.COLLECTION_NAME)
+            invalidate_retrieval_caches(config.COLLECTION_NAME)
         registry.prune(set())
         logger.info("文档目录为空，已清空向量切片与登记行")
         return 0
@@ -211,7 +211,7 @@ def index_documents(doc_dir: str | None = None) -> int:
         store.add_documents_with_ids(info["docs"], info["ids"])
         added_or_updated += 1
 
-    invalidate_bm25(config.COLLECTION_NAME)
+    invalidate_retrieval_caches(config.COLLECTION_NAME)
 
     # 登记表对账：全部活跃文档落账，失效行清理
     for doc_id, info in desired.items():
@@ -391,7 +391,7 @@ def _index_obsidian_impl(force: bool = False) -> dict:
             stats["indexed_files"] += 1
             stats["chunks"] += len(info["ids"])
         stats["status"] = "success"
-        invalidate_bm25(OBSIDIAN_COLLECTION)
+        invalidate_retrieval_caches(OBSIDIAN_COLLECTION)
         logger.info("Obsidian 全量索引完成: %d 文件 / %d 切片", stats["indexed_files"], stats["chunks"])
         return stats
 
@@ -436,7 +436,7 @@ def _index_obsidian_impl(force: bool = False) -> dict:
         stats["chunks"] += len(info["ids"])
 
     stats["status"] = "success"
-    invalidate_bm25(OBSIDIAN_COLLECTION)
+    invalidate_retrieval_caches(OBSIDIAN_COLLECTION)
     logger.info(
         "Obsidian 增量索引完成: 新增/更新 %d, 删除 %d, 跳过排除 %d",
         stats["updated"], stats["deleted"], stats["skipped_excluded"],
@@ -635,16 +635,26 @@ def retrieve(question: str, collection: str, k: int | None = None, *,
     knowledge_base 无此约束，传 None 即可。
     where 是元数据过滤（评估报告 B2）：dense 侧 Chroma 原生 pre-filter，
     BM25 侧先过滤再融合——两路结果都严格满足条件，可支撑「只在这篇笔记里搜」。
+    缓存（评估报告 5.4）：相同 (collection, question, k, where) 在 TTL 窗口内
+    直接复用结果，索引变更由 invalidate_retrieval_caches 主动失效。
 
     Returns:
         (dense_docs, bm25_docs, merged_docs)：前两者供评测分层统计单独命中率，
-        merged_docs 是最终送 LLM 的上下文（已经过精排）。
+        merged_docs 是最终送 LLM 的上下文（已经过精排 + 多样性截选）。
     """
-    from .hybrid import fuse_documents, get_bm25_retriever
+    from .hybrid import diversify_by_doc, fuse_documents, get_bm25_retriever
+    from .retrieval_cache import get_retrieval_cache
 
     store = get_vector_store(collection)
     top_k = k or config.RETRIEVE_TOP_K
     recall_n = max(config.RETRIEVE_RECALL_N, top_k)
+
+    cache = get_retrieval_cache()
+    cache_key = cache.make_key(question, top_k, where)
+    cached = cache.get(collection, cache_key)
+    if cached is not None:
+        logger.debug("检索缓存命中: %s «%s»", collection, question)
+        return cached
 
     recall_ctx = rwlock.read() if rwlock else contextlib.nullcontext()
     with recall_ctx:
@@ -667,20 +677,40 @@ def retrieve(question: str, collection: str, k: int | None = None, *,
     # 精排：把候选交给 Cross-Encoder 重排（失败自动降级为原顺序）
     # threshold 用于判定「知识库无相关内容」：低于阈值的候选被丢弃，
     # merged 为空时上层会返回「未找到相关内容」，而不是硬塞 3 条不相关资料给 LLM。
+    # top_n 取 top_k 的 3 倍：只留出一个多样性截选池——若直接取 top_k，
+    # 同一篇文档的相邻块可能已占满名额，5.3 的多样性截选无从做起。
     if config.RERANK_ENABLED:
         from .reranker import rerank_guarded
         # 走带过载保护的入口：并发超限/超时直接降级为 RRF 顺序，避免 CPU 打满后整体卡死
         started = time.perf_counter()
         merged = rerank_guarded(
-            question, candidates, top_n=top_k, threshold=config.RERANK_THRESHOLD
+            question, candidates, top_n=top_k * 3, threshold=config.RERANK_THRESHOLD
         )
         RETRIEVAL_STAGE_DURATION.labels(stage="rerank").observe(time.perf_counter() - started)
     else:
-        merged = candidates[:top_k]
+        merged = candidates[: top_k * 3]
+
+    # 多样性截选（评估报告 5.3）：每篇文档最多占 top_k 中的 N 条，防相邻块占满上下文
+    merged = diversify_by_doc(merged, top_k, config.RETRIEVE_MAX_PER_DOC)
 
     # 空结果占比是「知识库覆盖度」的直接信号：持续偏高说明语料缺口或阈值过严
     RAG_QUERIES_TOTAL.labels(result="hit" if merged else "empty").inc()
-    return dense_docs, bm25_docs, merged
+
+    result = (dense_docs, bm25_docs, merged)
+    cache.put(collection, cache_key, result)
+    return result
+
+
+def invalidate_retrieval_caches(collection: str | None = None) -> None:
+    """索引变更后的统一失效点：BM25 语料缓存 + 查询级检索结果缓存必须同时机失效。
+
+    任何改动向量库的路径（全量重建 / 增量更新 / 删除文档 / 清空）都必须调用它，
+    否则检索缓存会把旧索引进场漏给用户。
+    """
+    from .retrieval_cache import get_retrieval_cache
+
+    invalidate_bm25(collection)
+    get_retrieval_cache().clear(collection)
 
 
 def retrieve_obsidian(question: str, k: int | None = None, where: dict | None = None):
