@@ -346,6 +346,25 @@ class TestKnowledge:
         assert resp.json()["filename"] == "notes.md"
         assert (tmp_path / "notes.md").read_bytes() == b"# RRF"
 
+    def test_upload_rejects_path_traversal_and_illegal_names(self, client, user):
+        """文件名携带路径分隔符 / 点名一律拒绝（../../ 可写出上传目录写坏工程文件）"""
+        for name in ("../../config.py", "..\\evil.py", "sub/dir/notes.md", ".", ".."):
+            resp = client.post("/knowledge/upload", files={"file": (name, b"x")}, headers=user["headers"])
+            assert resp.status_code == 400, name
+        # 空文件名被 starlette multipart 校验拦在 422，业务层兜底 400，两者都算拒绝
+        resp = client.post("/knowledge/upload", files={"file": ("", b"x")}, headers=user["headers"])
+        assert resp.status_code in (400, 422)
+
+    def test_upload_size_limit_413_and_no_partial_file(self, client, user, monkeypatch, tmp_path):
+        """超过大小上限返回 413，且半截文件不留盘"""
+        monkeypatch.setattr(api, "UPLOAD_DIR", tmp_path)
+        monkeypatch.setattr(api.kb_config, "MAX_UPLOAD_MB", 1)
+        payload = b"x" * (1024 * 1024 + 1)
+        resp = client.post("/knowledge/upload", files={"file": ("big.md", payload)}, headers=user["headers"])
+        assert resp.status_code == 413
+        assert "大小上限" in resp.json()["error"]["message"]
+        assert not (tmp_path / "big.md").exists()
+
 
 # ═══════════════════════════════════════════
 #  消息反馈（点赞/点踩）

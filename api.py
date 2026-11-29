@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import threading
 import time
 from collections import OrderedDict, defaultdict
@@ -1209,8 +1208,16 @@ ALLOWED_EXTENSIONS = {".txt", ".md", ".pdf"}
 
 @app.post("/knowledge/upload")
 async def upload_document(file: UploadFile = File(...), user_id: int = Depends(get_current_user)):
-    """上传文档到知识库（PDF/TXT/MD）"""
-    suffix = Path(file.filename or "").suffix.lower()
+    """上传文档到知识库（PDF/TXT/MD）
+
+    安全约束：文件名只认 basename 且拒绝携带路径分隔符（防路径穿越写出上传目录）；
+    内容按块落盘累计校验，超上限返回 413（防无限制写入打满磁盘）。
+    """
+    raw_name = file.filename or ""
+    filename = Path(raw_name).name
+    if not filename or filename in (".", "..") or "/" in raw_name or "\\" in raw_name:
+        raise HTTPException(status_code=400, detail="文件名不合法")
+    suffix = Path(filename).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
@@ -1218,19 +1225,36 @@ async def upload_document(file: UploadFile = File(...), user_id: int = Depends(g
         )
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    file_path = UPLOAD_DIR / file.filename
+    file_path = UPLOAD_DIR / filename
+    # 兜底校验：resolve 后必须仍在上传目录内（防符号链接等意外路径逃逸）
+    if not file_path.resolve().is_relative_to(UPLOAD_DIR.resolve()):
+        raise HTTPException(status_code=400, detail="文件名不合法")
 
+    max_bytes = kb_config.MAX_UPLOAD_MB * 1024 * 1024
+    size = 0
     try:
         with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"文件超过大小上限 {kb_config.MAX_UPLOAD_MB}MB",
+                    )
+                buffer.write(chunk)
+    except HTTPException:
+        file_path.unlink(missing_ok=True)  # 半截文件不留盘
+        raise
     except Exception as e:
+        file_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail=f"文件保存失败: {str(e)}") from e
 
     return {
         "status": "success",
-        "filename": file.filename,
+        "filename": filename,
         "path": str(file_path),
-        "message": f"文件 {file.filename} 已上传，请调用 /knowledge/index 进行索引",
+        "size": size,
+        "message": f"文件 {filename} 已上传，请调用 /knowledge/index 进行索引",
     }
 
 

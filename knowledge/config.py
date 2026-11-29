@@ -11,6 +11,8 @@ class KnowledgeConfig:
         "KNOWLEDGE_DOCS_DIR",
         os.path.join(os.path.dirname(__file__), "docs"),
     )
+    # 单文件上传大小上限（MB）：按块落盘累计校验，超限即断（防打满磁盘/内存）
+    MAX_UPLOAD_MB: int = int(os.getenv("KNOWLEDGE_MAX_UPLOAD_MB", "20"))
 
     # ── 向量数据库持久化目录 ──
     VECTOR_DB_DIR: str = os.getenv(
