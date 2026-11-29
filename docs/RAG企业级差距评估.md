@@ -412,8 +412,8 @@ connector、ACL 同步、多租户、分布式向量库。面试能讲清两个�
 | 4.6-1 锁内检索串行 | ✅ 已修 | 2026-11-27：写优先读写锁（`utils/rwlock.py`），见 `eval/reports/index-lock-report.md` |
 | 4.6-2/3 rerank 过载与无快速失败 | ✅ 已修 | `reranker.py`：BoundedSemaphore + RERANK_TIMEOUT + 三态降级计数（方案 C） |
 | B3 索引阻塞事件循环 | ◐ 部分 | `asyncio.to_thread` 已接入（不再卡循环）；任务队列 / job 状态机未做 |
-| 4.7 生成层可信约束 | ❌ 未修 | 行内引用合法性校验、groundedness 兜底、间接提示注入防护待做 |
-| 4.4 元数据过滤 / ACL（B2） | ❌ 未修 | chunk 已落 `doc_id` 元数据（登记表可按文档删向量），检索侧 `where=` pre-filter 待做 |
+| 4.7 生成层可信约束 | ◐ 大半落地 | 71ad5c2：引用合法性校验（utils/citations.py，全出口清洗 + rag_citation_dropped_total 指标）+ 间接提示注入防护（RAG_PROMPT / Agent 资料边界声明）；运行时 faithfulness/NLI 复核未做（LLM-as-a-Judge 在评测层已有） |
+| 4.4 元数据过滤 / ACL（B2） | ◐ 部分落地 | 范围过滤检索已通：检索层 `where=` pre-filter（dense 侧 Chroma 原生过滤、BM25 侧先滤后融），两个检索工具支持按笔记/文档限定（test_tool_filters.py 锁死）；租户隔离与 ACL 同步未做 |
 | 4.5 任务队列 / 蓝绿索引 | ❌ 未修 | 企业特性，按第七节方案 C 口径只补认知 |
 | 5.2 / 5.3 / 5.4 查询改写 / 多样性 / 缓存 | ❌ 未修 | 待做 |
 

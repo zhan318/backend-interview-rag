@@ -14,15 +14,20 @@ from knowledge.hybrid import invalidate_bm25
 
 
 class FakeStore:
-    """内存向量库：dense 检索按「查询词是否出现在正文」模拟语义命中。"""
+    """内存向量库：dense 检索按「查询词是否出现在正文」模拟语义命中，支持 where 过滤。"""
 
     def __init__(self, docs, collection_name="fake"):
         self.collection_name = collection_name
         self._docs = docs
+        self.search_where: list = []  # 记录 search 收到的 where 参数
 
-    def search(self, query, k=None):
+    def search(self, query, k=None, where=None):
+        self.search_where.append(where)
         terms = [t for t in query.split() if t]
         hits = [d for d in self._docs if any(t in d.page_content for t in terms)]
+        if where:
+            from knowledge.pipeline import _matches_where
+            hits = [d for d in hits if _matches_where(d.metadata or {}, where)]
         return hits[:k] if k else hits
 
     def get(self, ids=None, include=None):
@@ -137,3 +142,47 @@ def test_query_sanitizes_fabricated_citations(kb_store, monkeypatch):
 
     assert "[9]" not in answer
     assert "[1]" in answer
+
+
+# ── B2：where 元数据过滤 ──
+
+def test_matches_where_operators():
+    from knowledge.pipeline import _matches_where
+
+    assert _matches_where({"doc_id": "a"}, {"doc_id": "a"}) is True
+    assert _matches_where({"doc_id": "a"}, {"doc_id": "b"}) is False
+    assert _matches_where({"doc_id": "a"}, {"doc_id": {"$eq": "a"}}) is True
+    assert _matches_where({"doc_id": "a"}, {"doc_id": {"$in": ["a", "b"]}}) is True
+    assert _matches_where({"doc_id": "a"}, {"doc_id": {"$in": ["b"]}}) is False
+    assert _matches_where(
+        {"doc_id": "a", "mtime": 1.0}, {"$and": [{"doc_id": "a"}, {"mtime": 1.0}]}
+    ) is True
+    assert _matches_where({"doc_id": "a"}, {"mtime": 1.0}) is False  # 缺键不满足
+
+
+def test_where_filters_both_legs(kb_store, monkeypatch):
+    """where 过滤两路生效：dense 侧 pre-filter，BM25 侧先过滤再融合，结果只含目标文档"""
+    monkeypatch.setattr(
+        "knowledge.reranker.rerank_guarded",
+        lambda q, cands, top_n, threshold: cands[:top_n],
+    )
+    dense, bm25, merged = pipeline.retrieve(
+        "堆排序", "fake_collection", where={"doc_id": "b"}
+    )
+
+    assert kb_store.search_where[-1] == {"doc_id": "b"}   # dense 侧收到过滤条件
+    assert all(d.metadata["doc_id"] == "b" for d in dense)
+    assert all(d.metadata["doc_id"] == "b" for d in bm25)  # BM25 侧同样被过滤
+    assert merged and merged[0].metadata["doc_id"] == "b"
+
+
+def test_where_no_match_returns_empty(kb_store, monkeypatch):
+    """过滤条件无匹配：两路皆空、merged 为空（上层拒答），而不是全库乱搜"""
+    monkeypatch.setattr(
+        "knowledge.reranker.rerank_guarded",
+        lambda q, cands, top_n, threshold: cands[:top_n],
+    )
+    dense, bm25, merged = pipeline.retrieve(
+        "堆排序", "fake_collection", where={"doc_id": "不存在"}
+    )
+    assert dense == [] and bm25 == [] and merged == []

@@ -131,7 +131,7 @@ class _FakeStore:
     def count(self) -> int:
         return len(self._docs) if self._docs else 1   # 默认非空，避免触发自动索引
 
-    def search(self, query: str, k: int | None = None):
+    def search(self, query: str, k: int | None = None, where: dict | None = None):
         self.search_calls.append({"query": query, "k": k})
         return self._docs[: (k or 3)]
 
@@ -185,7 +185,7 @@ class TestObsidianToolContract:
             Passage(index=2, content="三路划分实现", source="AI学习/算法/快排-优化.md"),
         ]
         monkeypatch.setattr(
-            "knowledge.pipeline.retrieve_obsidian_passages", lambda q, k=None: fake
+            "knowledge.pipeline.retrieve_obsidian_passages", lambda q, k=None, where=None: fake
         )
 
         out = obsidian.search_obsidian_notes("快排怎么写")
@@ -197,7 +197,7 @@ class TestObsidianToolContract:
         from tools import obsidian
 
         monkeypatch.setattr(
-            "knowledge.pipeline.retrieve_obsidian_passages", lambda q, k=None: []
+            "knowledge.pipeline.retrieve_obsidian_passages", lambda q, k=None, where=None: []
         )
         out = obsidian.search_obsidian_notes("库里完全没有的主题")
         assert out == obsidian.EMPTY_HINT
@@ -211,7 +211,7 @@ class TestObsidianToolContract:
 
         fake = [Passage(index=1, content="异步命中的正文", source="a.md")]
         monkeypatch.setattr(
-            "knowledge.pipeline.retrieve_obsidian_passages", lambda q, k=None: fake
+            "knowledge.pipeline.retrieve_obsidian_passages", lambda q, k=None, where=None: fake
         )
         out = asyncio.run(obsidian.search_obsidian_notes_async("问题"))
         assert out.startswith("[1] 来源: a.md")
@@ -233,7 +233,7 @@ class TestKnowledgeToolContract:
 
         fake = [Passage(index=1, content="上传文档的正文", source="readme.md")]
         monkeypatch.setattr(
-            "knowledge.pipeline.retrieve_knowledge_passages", lambda q, k=None: fake
+            "knowledge.pipeline.retrieve_knowledge_passages", lambda q, k=None, where=None: fake
         )
         out = rag_tool.knowledge_search("问点什么")
         assert out == "[1] 来源: readme.md\n上传文档的正文"
@@ -242,7 +242,7 @@ class TestKnowledgeToolContract:
         from tools import rag_tool
 
         monkeypatch.setattr(
-            "knowledge.pipeline.retrieve_knowledge_passages", lambda q, k=None: []
+            "knowledge.pipeline.retrieve_knowledge_passages", lambda q, k=None, where=None: []
         )
         assert rag_tool.knowledge_search("x") == rag_tool.EMPTY_HINT
 
@@ -253,7 +253,7 @@ class TestKnowledgeToolContract:
 
         fake = [Passage(index=1, content="异步正文", source="b.md")]
         monkeypatch.setattr(
-            "knowledge.pipeline.retrieve_knowledge_passages", lambda q, k=None: fake
+            "knowledge.pipeline.retrieve_knowledge_passages", lambda q, k=None, where=None: fake
         )
         out = asyncio.run(rag_tool.knowledge_search_async("问题"))
         assert out.startswith("[1] 来源: b.md")

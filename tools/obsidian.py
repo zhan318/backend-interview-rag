@@ -19,9 +19,25 @@ _SEARCH_DESC = (
     "在用户的 Obsidian 个人知识库中检索相关笔记的原文片段。"
     "返回形如「[1] 来源: 路径 + 正文」的片段列表，不是答案——你需要自己从中归纳；"
     "引用某条片段时在句末标注对应编号，如 [1]。"
+    "用户明确只要某篇笔记的内容时，把 note 传为该笔记的标题或路径，检索范围就限定在这篇笔记。"
     "当用户询问自己的笔记、个人知识、或 vault 中的主题时使用。"
     "它与 knowledge_search 是两套独立的知识库，不要混用。"
 )
+
+
+def _resolve_note_doc_id(note: str) -> str | None:
+    """把笔记名/路径解析为确定性 doc_id（与索引侧同一哈希口径），找不到返回 None"""
+    from config import OBSIDIAN_VAULT_DIR
+    from knowledge.doc_registry import doc_id_for
+
+    p = _resolve_note(note)
+    if p is None or not OBSIDIAN_VAULT_DIR:
+        return None
+    try:
+        rel = str(p.resolve().relative_to(Path(OBSIDIAN_VAULT_DIR).resolve()))
+    except ValueError:
+        return None
+    return doc_id_for(rel)
 
 
 def _resolve_note(note: str) -> Path | None:
@@ -59,7 +75,7 @@ def _resolve_note(note: str) -> Path | None:
 
 
 @registry.register(description=_SEARCH_DESC)
-def search_obsidian_notes(query: str) -> str:
+def search_obsidian_notes(query: str, note: str = "") -> str:
     """在 Obsidian 知识库中检索相关片段（同步版）。
 
     只做检索，不做生成：返回带编号的原文片段，由主链路统一生成一次答案。
@@ -68,12 +84,21 @@ def search_obsidian_notes(query: str) -> str:
 
     Args:
         query: 用户的问题或查询关键词
+        note: 可选，限定只检索这篇笔记（标题或 vault 内路径）
     """
-    logger.info("Obsidian 检索工具被调用: %s", query)
+    logger.info("Obsidian 检索工具被调用: %s, note=%s", query, note or "(全库)")
     from knowledge.passages import format_passages
     from knowledge.pipeline import retrieve_obsidian_passages
 
-    passages = retrieve_obsidian_passages(query)
+    where = None
+    if note:
+        doc_id = _resolve_note_doc_id(note)
+        if doc_id is None:
+            return f"笔记库中没有找到「{note}」这篇笔记。请如实告知用户，不要编造。"
+        # 元数据 pre-filter：检索只在目标笔记的切片上进行（B2）
+        where = {"doc_id": doc_id}
+
+    passages = retrieve_obsidian_passages(query, where=where)
     if not passages:
         logger.info("Obsidian 检索无命中: %s", query)
         return EMPTY_HINT
@@ -82,21 +107,29 @@ def search_obsidian_notes(query: str) -> str:
 
 
 @registry.register_async(description=_SEARCH_DESC)
-async def search_obsidian_notes_async(query: str) -> str:
+async def search_obsidian_notes_async(query: str, note: str = "") -> str:
     """在 Obsidian 知识库中检索相关片段（异步版，Agent.arun 使用）。
 
     检索是 CPU 密集的同步实现（含 Cross-Encoder 精排），放入线程池避免阻塞事件循环。
 
     Args:
         query: 用户的问题或查询关键词
+        note: 可选，限定只检索这篇笔记（标题或 vault 内路径）
     """
     import asyncio
 
-    logger.info("Obsidian 检索工具被调用(异步): %s", query)
+    logger.info("Obsidian 检索工具被调用(异步): %s, note=%s", query, note or "(全库)")
     from knowledge.passages import format_passages
     from knowledge.pipeline import retrieve_obsidian_passages
 
-    passages = await asyncio.to_thread(retrieve_obsidian_passages, query)
+    where = None
+    if note:
+        doc_id = _resolve_note_doc_id(note)
+        if doc_id is None:
+            return f"笔记库中没有找到「{note}」这篇笔记。请如实告知用户，不要编造。"
+        where = {"doc_id": doc_id}
+
+    passages = await asyncio.to_thread(retrieve_obsidian_passages, query, where=where)
     if not passages:
         logger.info("Obsidian 检索无命中(异步): %s", query)
         return EMPTY_HINT

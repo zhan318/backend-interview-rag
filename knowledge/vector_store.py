@@ -146,11 +146,18 @@ class VectorStore:
             )
         return self._retriever
 
-    def search(self, query: str, k: int | None = None) -> list[Document]:
-        """语义检索，返回 Document 列表"""
-        retriever = self.get_retriever(k)
-        docs = retriever.invoke(query)
-        return docs
+    def search(self, query: str, k: int | None = None,
+               where: dict | None = None) -> list[Document]:
+        """语义检索，返回 Document 列表。
+
+        where 是 Chroma 元数据 pre-filter（检索前过滤）：如 {"doc_id": "x"} 或
+        {"doc_id": {"$in": ["a", "b"]}}。ACL/范围过滤必须在检索前做——
+        检索后筛会让无权切片挤占召回位，召回率断崖（评估报告 4.4/B2）。
+        """
+        kwargs: dict = {"k": k or config.RETRIEVE_TOP_K}
+        if where:
+            kwargs["filter"] = where
+        return self._store.similarity_search(query, **kwargs)
 
     # ── 底层访问（供增量索引使用）──
 

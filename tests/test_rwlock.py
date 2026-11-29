@@ -43,7 +43,7 @@ class _FakeStore:
         self.collection_name = name
         self._count = count
 
-    def search(self, query, k=5):
+    def search(self, query, k=5, where=None):
         return []
 
     def get(self, include=None):

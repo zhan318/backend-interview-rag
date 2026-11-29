@@ -193,3 +193,15 @@ def test_index_empty_dir_clears_vectors_and_registry(kb_env):
     count_before = store.count()
     assert pipeline.index_documents() == count_before
     assert store.count() == count_before
+
+
+def test_index_cleans_legacy_chunks_without_doc_id(kb_env):
+    """迁移：A3 之前入库的切片没有确定性 doc_id（重复索引会累积的根源），索引时清掉重写"""
+    docs_dir, store = kb_env
+    store.items["legacy_uuid_1"] = {"metadata": {"source": "old.md"}}  # 无 doc_id 的存量
+    _write_doc(docs_dir, "a.md", "# A\n内容。")
+
+    assert pipeline.index_documents() == 1
+    assert "legacy_uuid_1" not in store.items
+    # 存量清掉后只剩带确定性 id 的新切片，可参与后续增量对比
+    assert all(m["metadata"].get("doc_id") for m in store.items.values())

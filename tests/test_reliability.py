@@ -206,5 +206,5 @@ class _FakeStore:
     def __init__(self, docs):
         self._docs = docs
 
-    def search(self, query, k):
+    def search(self, query, k, where=None):
         return self._docs[:k]

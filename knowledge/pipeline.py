@@ -180,11 +180,19 @@ def index_documents(doc_dir: str | None = None) -> int:
     existing = store.get(include=["metadatas"]) or {}
     old_by_doc: dict[str, list] = {}
     old_mtime: dict[str, float] = {}
+    legacy_ids: list[str] = []
     for _id, meta in zip(existing.get("ids", []) or [],
                          existing.get("metadatas", []) or [], strict=False):
         if meta.get("doc_id"):
             old_by_doc.setdefault(meta["doc_id"], []).append(_id)
             old_mtime[meta["doc_id"]] = meta.get("mtime", 0)
+        else:
+            # 迁移：A3 之前入库的切片没有确定性 doc_id（重复索引会累积的根源），
+            # 无法参与增量对比，直接清掉，随后按 desired 全量重写
+            legacy_ids.append(_id)
+    if legacy_ids:
+        store.delete(legacy_ids)
+        logger.info("清理无 doc_id 的旧切片 %d 条（A3 之前的存量）", len(legacy_ids))
 
     # 清理磁盘上已删除的文件（ghost chunks）
     for doc_id, ids in old_by_doc.items():
@@ -273,7 +281,8 @@ async def query_async(question: str) -> str:
     return await asyncio.to_thread(query, question)
 
 
-def retrieve_knowledge_passages(question: str, k: int | None = None):
+def retrieve_knowledge_passages(question: str, k: int | None = None,
+                                where: dict | None = None):
     """知识库（上传文档）检索，返回结构化片段，**不调用 LLM**。
 
     与 query() 的分工：
@@ -292,7 +301,7 @@ def retrieve_knowledge_passages(question: str, k: int | None = None):
         if index_documents() == 0:
             return []
 
-    _, _, merged = retrieve(question, config.COLLECTION_NAME, k)
+    _, _, merged = retrieve(question, config.COLLECTION_NAME, k, where=where)
     return to_passages(merged)
 
 
@@ -589,7 +598,29 @@ _obsidian_llm = None
 _obsidian_llm_provider = None
 
 
-def retrieve(question: str, collection: str, k: int | None = None, *, rwlock=None):
+def _matches_where(meta: dict, where: dict) -> bool:
+    """Chroma where 语法的最小实现（隐式 eq / $eq / $in / $and），用于 BM25 侧过滤。
+
+    dense 侧由 Chroma 原生 pre-filter（vector_store.search 的 filter 参数）；
+    BM25 语料是全量内存索引，无法按条件重建，只能对召回结果过滤——
+    先过滤再融合，不会污染排序，只是候选变少。
+    """
+    for key, cond in where.items():
+        if key == "$and":
+            if not all(_matches_where(meta, sub) for sub in cond):
+                return False
+        elif isinstance(cond, dict):
+            if "$in" in cond and meta.get(key) not in cond["$in"]:
+                return False
+            if "$eq" in cond and meta.get(key) != cond["$eq"]:
+                return False
+        elif meta.get(key) != cond:
+            return False
+    return True
+
+
+def retrieve(question: str, collection: str, k: int | None = None, *,
+             rwlock=None, where: dict | None = None):
     """通用两阶段检索：dense + BM25 宽召回 → RRF 融合 → Cross-Encoder 精排 + 阈值。
 
     1) 召回阶段：dense 语义检索与 BM25 稀疏检索各取 RECALL_N 条（宽召回）
@@ -602,6 +633,8 @@ def retrieve(question: str, collection: str, k: int | None = None, *, rwlock=Non
     上传文档语料差异大时需重新校准。
     rwlock 传读写锁时，召回段持其读锁与索引重建互斥（Obsidian 的「删旧→写新」窗口保护）；
     knowledge_base 无此约束，传 None 即可。
+    where 是元数据过滤（评估报告 B2）：dense 侧 Chroma 原生 pre-filter，
+    BM25 侧先过滤再融合——两路结果都严格满足条件，可支撑「只在这篇笔记里搜」。
 
     Returns:
         (dense_docs, bm25_docs, merged_docs)：前两者供评测分层统计单独命中率，
@@ -616,12 +649,15 @@ def retrieve(question: str, collection: str, k: int | None = None, *, rwlock=Non
     recall_ctx = rwlock.read() if rwlock else contextlib.nullcontext()
     with recall_ctx:
         started = time.perf_counter()
-        dense_docs = store.search(question, k=recall_n)
+        dense_docs = store.search(question, k=recall_n, where=where)
         RETRIEVAL_STAGE_DURATION.labels(stage="dense").observe(time.perf_counter() - started)
 
         started = time.perf_counter()
         bm25_docs = get_bm25_retriever(store).search(question, k=recall_n)
         RETRIEVAL_STAGE_DURATION.labels(stage="bm25").observe(time.perf_counter() - started)
+
+    if where:
+        bm25_docs = [d for d in bm25_docs if _matches_where(d.metadata or {}, where)]
 
     # RRF 融合是纯内存计算，放在锁外执行，尽量缩短持锁时间
     started = time.perf_counter()
@@ -647,16 +683,17 @@ def retrieve(question: str, collection: str, k: int | None = None, *, rwlock=Non
     return dense_docs, bm25_docs, merged
 
 
-def retrieve_obsidian(question: str, k: int | None = None):
+def retrieve_obsidian(question: str, k: int | None = None, where: dict | None = None):
     """Obsidian 两阶段检索（通用 retrieve() 的 Obsidian 入口）。
 
     单独保留函数形态：eval_retrieval / eval_ablation / query_obsidian 都按此签名调用，
     且 Obsidian 需要传读写锁与索引重建互斥。
     """
-    return retrieve(question, OBSIDIAN_COLLECTION, k, rwlock=_obsidian_rwlock)
+    return retrieve(question, OBSIDIAN_COLLECTION, k, rwlock=_obsidian_rwlock, where=where)
 
 
-def retrieve_obsidian_passages(question: str, k: int | None = None):
+def retrieve_obsidian_passages(question: str, k: int | None = None,
+                               where: dict | None = None):
     """Obsidian 检索，返回结构化片段，**不调用 LLM**（Agent 工具的正式入口）。
 
     复用 retrieve_obsidian() 的完整两阶段检索（dense + BM25 → RRF → 精排 + 阈值），
@@ -671,7 +708,7 @@ def retrieve_obsidian_passages(question: str, k: int | None = None):
     if is_empty:
         return []
 
-    dense_docs, bm25_docs, merged = retrieve_obsidian(question, k)
+    dense_docs, bm25_docs, merged = retrieve_obsidian(question, k, where)
     return to_passages(merged, dense_docs, bm25_docs)
 
 
