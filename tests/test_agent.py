@@ -73,6 +73,49 @@ def test_load_context_injects_summary(patched_agent, memory):
     assert patched_agent.messages[0]["role"] == "system"
 
 
+# ── 引用合法性（评估 4.7） ──
+
+_PASSAGES = "[1] 来源: a.md\n片段一\n\n[2] 来源: b.md\n片段二"
+
+
+def test_run_sanitizes_fabricated_citations(patched_agent, monkeypatch):
+    """检索后编造编号（[3] 超出 2 条片段）在出口被清洗；合法 [1] 保留"""
+    calls = {"n": 0}
+
+    def fake_chat(messages, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            tc = SimpleNamespace(id="t1", function=SimpleNamespace(
+                name="search_obsidian_notes", arguments='{"query": "x"}'))
+            msg = SimpleNamespace(content="", tool_calls=[tc])
+            msg.model_dump = lambda: {"role": "assistant", "content": ""}
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=msg,
+                finish_reason="tool_calls")], usage=None)
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="答案引用 [3]（编造）和 [1]（合法）", tool_calls=[]),
+            finish_reason="stop")], usage=None)
+
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    # 工具结果打桩：绕开真实检索（此处只验证出口清洗的接线）
+    monkeypatch.setattr(patched_agent, "_execute_tool", lambda tc: _PASSAGES)
+
+    answer = patched_agent.run("问")
+    assert "[3]" not in answer
+    assert "[1]" in answer
+
+
+def test_run_without_tool_results_keeps_brackets(patched_agent, monkeypatch):
+    """纯聊天（无检索片段）：方括号内容是普通文本，不得清洗"""
+    def fake_chat(messages, **kwargs):
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="数组下标 arr[9] 从 0 开始", tool_calls=[]),
+            finish_reason="stop")], usage=None)
+
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    assert patched_agent.run("问") == "数组下标 arr[9] 从 0 开始"
+
+
 def test_load_context_without_summary(patched_agent, memory):
     memory.save_message("test_session", "user", "hi")
     patched_agent._load_context()

@@ -87,6 +87,12 @@ RAG_QUERIES_TOTAL = Counter(
     ["result"],  # hit / empty（empty = 精排阈值过滤后无相关内容）
 )
 
+# 编造引用编号是「答案不可信」的直接信号：持续偏高说明模型在超出检索集作答
+CITATION_DROPPED_TOTAL = Counter(
+    "rag_citation_dropped_total",
+    "被清洗的越界引用角标数量（模型编造的编号）",
+)
+
 RERANK_DEGRADED_TOTAL = Counter(
     "rerank_degraded_total",
     "精排降级次数（过载保护）",

@@ -118,3 +118,22 @@ def test_query_generates_with_shared_retrieval(kb_store, monkeypatch):
     assert answer == "基于上下文的答案"
     assert "快速排序" in captured["context"]       # 上下文来自两阶段检索
     assert captured["question"] == "快速排序"
+
+
+def test_query_sanitizes_fabricated_citations(kb_store, monkeypatch):
+    """固定 RAG 链路出口清洗越界角标：检索只命中 1 条，[1] 合法、[9] 是编造"""
+    monkeypatch.setattr(
+        "knowledge.reranker.rerank_guarded",
+        lambda q, cands, top_n, threshold: cands[:top_n],
+    )
+
+    class FakeChain:
+        @staticmethod
+        def invoke(inputs):
+            return "答案引用了存在的 [1] 和编造的 [9]"
+
+    monkeypatch.setattr(pipeline, "_chain", FakeChain())
+    answer = pipeline.query("快速排序")
+
+    assert "[9]" not in answer
+    assert "[1]" in answer
