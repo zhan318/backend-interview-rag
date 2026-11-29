@@ -315,6 +315,8 @@ class TestKnowledge:
         assert client.post("/knowledge/query", json={"question": "x"}).status_code == 401
         assert client.post("/knowledge/index").status_code == 401
         assert client.post("/knowledge/upload", files={"file": ("a.md", b"x")}).status_code == 401
+        assert client.get("/knowledge/documents").status_code == 401
+        assert client.delete("/knowledge/documents/deadbeef").status_code == 401
         assert client.post("/obsidian/index").status_code == 401
         assert client.get("/obsidian/status").status_code == 401
 
@@ -341,10 +343,93 @@ class TestKnowledge:
 
     def test_upload_writes_file_to_upload_dir(self, client, user, monkeypatch, tmp_path):
         monkeypatch.setattr(api, "UPLOAD_DIR", tmp_path)
+        monkeypatch.setattr(api.kb_config, "DOC_REGISTRY_PATH", str(tmp_path / "registry.db"))
         resp = client.post("/knowledge/upload", files={"file": ("notes.md", b"# RRF")}, headers=user["headers"])
         assert resp.status_code == 200
-        assert resp.json()["filename"] == "notes.md"
+        body = resp.json()
+        assert body["filename"] == "notes.md"
+        assert body["doc_id"]
         assert (tmp_path / "notes.md").read_bytes() == b"# RRF"
+        # 上传即登记：pending 状态 + 上传者（索引同步后转 indexed 且不丢上传者）
+        from knowledge.doc_registry import DocRegistry
+        rec = DocRegistry().get(body["doc_id"])
+        assert rec["status"] == "pending"
+        assert rec["uploader"] == user["id"]
+
+    def test_list_and_delete_document(self, client, user, monkeypatch, tmp_path):
+        """列出登记表；删除文档三方清理：磁盘文件 + 向量切片 + 登记行"""
+        from knowledge.doc_registry import DocRegistry, doc_id_for
+
+        monkeypatch.setattr(api.kb_config, "DOCS_DIR", str(tmp_path))
+        monkeypatch.setattr(api.kb_config, "DOC_REGISTRY_PATH", str(tmp_path / "registry.db"))
+
+        class FakeStore:
+            def __init__(self):
+                self.items = {}
+
+            def get(self, ids=None, include=None):
+                return {"ids": list(self.items),
+                        "metadatas": [self.items[i] for i in self.items]}
+
+            def delete(self, ids):
+                for i in ids or []:
+                    self.items.pop(i, None)
+
+        store = FakeStore()
+        monkeypatch.setattr("knowledge.vector_store.get_vector_store", lambda name=None: store)
+        store.items["deadbeef_0"] = {"doc_id": doc_id_for("notes.md")}
+
+        f = tmp_path / "notes.md"
+        f.write_text("# RRF", encoding="utf-8")
+        doc_id = DocRegistry().record_upload("notes.md", uploader=user["id"])
+
+        # 列出：登记行 + 上传者富化
+        resp = client.get("/knowledge/documents", headers=user["headers"])
+        assert resp.status_code == 200
+        docs = resp.json()["documents"]
+        assert [d["doc_id"] for d in docs] == [doc_id]
+        assert docs[0]["status"] == "pending"
+        assert docs[0]["uploader_name"] == "alice"
+
+        # 删除：三方清理
+        resp = client.delete(f"/knowledge/documents/{doc_id}", headers=user["headers"])
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["deleted_chunks"] == 1
+        assert body["file_deleted"] is True
+        assert not f.exists()
+        assert store.items == {}
+        assert DocRegistry().get(doc_id) is None
+
+        # 删不存在的文档 → 404
+        assert client.delete(f"/knowledge/documents/{doc_id}", headers=user["headers"]).status_code == 404
+
+    def test_delete_document_without_registry_cleans_vector_residue(self, client, user, monkeypatch, tmp_path):
+        """登记行缺失时仍按 doc_id 清理向量残留（账本丢了，向量库不能留 ghost）"""
+        from knowledge.doc_registry import doc_id_for
+
+        monkeypatch.setattr(api.kb_config, "DOC_REGISTRY_PATH", str(tmp_path / "registry.db"))
+
+        class FakeStore:
+            def __init__(self):
+                self.items = {}
+
+            def get(self, ids=None, include=None):
+                return {"ids": list(self.items),
+                        "metadatas": [self.items[i] for i in self.items]}
+
+            def delete(self, ids):
+                for i in ids or []:
+                    self.items.pop(i, None)
+
+        store = FakeStore()
+        monkeypatch.setattr("knowledge.vector_store.get_vector_store", lambda name=None: store)
+        store.items["ghost_0"] = {"doc_id": doc_id_for("lost.md")}
+
+        resp = client.delete(f"/knowledge/documents/{doc_id_for('lost.md')}", headers=user["headers"])
+        assert resp.status_code == 200
+        assert resp.json()["deleted_chunks"] == 1
+        assert store.items == {}
 
     def test_upload_rejects_path_traversal_and_illegal_names(self, client, user):
         """文件名携带路径分隔符 / 点名一律拒绝（../../ 可写出上传目录写坏工程文件）"""

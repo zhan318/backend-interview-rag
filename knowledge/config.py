@@ -19,6 +19,11 @@ class KnowledgeConfig:
         "KNOWLEDGE_VECTOR_DB_DIR",
         os.path.join(os.path.dirname(__file__), "chroma_db"),
     )
+    # 文档登记表（索引治理：列出/删除/对账；见 doc_registry.py）
+    DOC_REGISTRY_PATH: str = os.getenv(
+        "KNOWLEDGE_DOC_REGISTRY_PATH",
+        os.path.join(os.path.dirname(__file__), "doc_registry.db"),
+    )
 
     # ── 文本切片 ──
     CHUNK_SIZE: int = int(os.getenv("KNOWLEDGE_CHUNK_SIZE", "500"))

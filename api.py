@@ -36,6 +36,7 @@ from auth import update_password as auth_update_password
 from chatbot.chatbot import MODEL_PRESETS, get_available_models, get_default_provider
 from config import LLM_PROVIDER, MODEL_CATALOG
 from knowledge.config import config as kb_config
+from knowledge.doc_registry import DocRegistry
 from knowledge.pipeline import index_documents, index_obsidian
 from knowledge.pipeline import query as rag_query
 from memory.memory import Memory
@@ -1249,12 +1250,83 @@ async def upload_document(file: UploadFile = File(...), user_id: int = Depends(g
         file_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail=f"文件保存失败: {str(e)}") from e
 
+    # 登记表落账：status=pending（索引同步后置为 indexed），上传者不随重索引丢失
+    try:
+        doc_id = DocRegistry().record_upload(filename, uploader=user_id, size_bytes=size)
+    except Exception as e:
+        logger.warning("文档登记失败（不影响上传）: %s", e)
+        doc_id = None
+
     return {
         "status": "success",
         "filename": filename,
+        "doc_id": doc_id,
         "path": str(file_path),
         "size": size,
         "message": f"文件 {filename} 已上传，请调用 /knowledge/index 进行索引",
+    }
+
+
+@app.get("/knowledge/documents")
+async def list_knowledge_documents(user_id: int = Depends(get_current_user)):
+    """列出知识库文档（登记表：doc_id / 来源 / 状态 / 切片数 / 上传者）"""
+    documents = DocRegistry().list_documents()
+    for d in documents:
+        if d.get("uploader"):
+            info = auth_get_user_info(d["uploader"])
+            d["uploader_name"] = (info or {}).get("username")
+        else:
+            d["uploader_name"] = None
+    return {"documents": documents}
+
+
+@app.delete("/knowledge/documents/{doc_id}")
+async def delete_knowledge_document(doc_id: str, user_id: int = Depends(get_current_user)):
+    """删除单份文档：磁盘文件 + 向量切片 + 登记行 三方一并清理。
+
+    登记表是账本，向量库是事实来源——即使登记行缺失，仍按 doc_id 清理向量残留。
+    """
+    # chromadb / BM25 为重模块，与既有端点一致保持延迟导入
+    from knowledge.hybrid import invalidate_bm25
+    from knowledge.vector_store import get_vector_store
+
+    registry = DocRegistry()
+    record = registry.get(doc_id)
+
+    # 删向量切片（含登记缺失但有残留的情况）
+    store = get_vector_store()
+    existing = store.get(include=["metadatas"]) or {}
+    stale_ids = [
+        _id for _id, meta in zip(existing.get("ids", []) or [],
+                                 existing.get("metadatas", []) or [], strict=False)
+        if meta.get("doc_id") == doc_id
+    ]
+    if stale_ids:
+        store.delete(stale_ids)
+        invalidate_bm25(kb_config.COLLECTION_NAME)
+
+    if record is None:
+        if stale_ids:
+            logger.warning("删除了未登记文档 %s 的 %d 条向量残留", doc_id, len(stale_ids))
+            return {"ok": True, "doc_id": doc_id, "deleted_chunks": len(stale_ids),
+                    "file_deleted": False, "message": "登记行不存在，仅清理向量残留"}
+        raise HTTPException(status_code=404, detail="文档不存在")
+
+    # 删磁盘文件（防穿越：解析后必须仍在文档目录内）
+    file_path = (Path(kb_config.DOCS_DIR) / record["filename"]).resolve()
+    file_deleted = False
+    if file_path.is_relative_to(Path(kb_config.DOCS_DIR).resolve()) and file_path.exists():
+        file_path.unlink()
+        file_deleted = True
+
+    registry.delete(doc_id)
+    return {
+        "ok": True,
+        "doc_id": doc_id,
+        "deleted_chunks": len(stale_ids),
+        "file_deleted": file_deleted,
+        "message": f"文档 {record['filename']} 已删除"
+                   + ("（文件不在磁盘，仅清理了索引）" if not file_deleted else ""),
     }
 
 

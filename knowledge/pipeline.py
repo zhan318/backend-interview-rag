@@ -21,6 +21,7 @@ from utils.rwlock import ReadWriteLock
 
 from .chunker import Chunker
 from .config import config
+from .doc_registry import DocRegistry, doc_id_for
 from .hybrid import invalidate_bm25
 from .loader import is_path_excluded, load_directory
 from .retriever import get_retriever
@@ -129,22 +130,99 @@ def _build_chain():
 # ═══════════════════════════════════════════
 
 def index_documents(doc_dir: str | None = None) -> int:
-    """索引文档：加载 → 切片 → 向量化 → 存储"""
+    """幂等索引 knowledge/docs → knowledge_base collection（加载 → 切片 → 向量化 → 存储）。
+
+    与 Obsidian 链路同一套增量机制：确定性 id（路径哈希 + 序号）+ mtime/切片数对比。
+    - 重复执行不再累积重复切片（此前 add_documents 每次生成新 UUID，越点越多）；
+    - 磁盘上已删除的文件同步清理向量切片（ghost chunks）与登记行；
+    - 变更的文件先删旧切片再写新切片。
+
+    Returns:
+        collection 当前切片总数（幂等执行两次返回值一致）
+    """
     doc_dir = doc_dir or config.DOCS_DIR
     logger.info("开始索引: %s", doc_dir)
+    registry = DocRegistry()
+
+    base = Path(doc_dir)
+    if not base.exists():
+        # 目录不存在大概率是配置指错，此时不做对账（清光账本比多几条旧账危险）
+        logger.warning("文档目录不存在，跳过索引: %s", doc_dir)
+        return get_vector_store().count()
 
     docs = load_directory(doc_dir)
+    store = get_vector_store()
     if not docs:
-        logger.warning("未找到文档")
+        # 目录存在但无文档：视为用户清空了目录，同步清空向量与登记（不留 ghost）
+        existing = store.get(include=["metadatas"]) or {}
+        ids = existing.get("ids", []) or []
+        if ids:
+            store.delete(ids)
+            invalidate_bm25(config.COLLECTION_NAME)
+        registry.prune(set())
+        logger.info("文档目录为空，已清空向量切片与登记行")
         return 0
 
     chunker = Chunker()
     chunks = chunker.split_documents(docs)
-    store = get_vector_store()
-    store.add_documents(chunks)
+
+    # 按文件分组：确定性 id = sha1(rel_path)[:16] + 序号
+    desired: dict[str, dict] = {}
+    base_resolved = base.resolve()
+    for d in chunks:
+        src = Path(d.metadata["source"]).resolve()
+        rel = str(src.relative_to(base_resolved))
+        doc_id = doc_id_for(rel)
+        mtime = src.stat().st_mtime
+        d.metadata["doc_id"] = doc_id
+        d.metadata["mtime"] = mtime
+        info = desired.setdefault(
+            doc_id, {"ids": [], "docs": [], "mtime": mtime, "rel": rel,
+                     "size": src.stat().st_size}
+        )
+        info["ids"].append(f"{doc_id}_{len(info['ids'])}")
+        info["docs"].append(d)
+
+    # 对比存量：doc_id → 旧切片 id 列表 / mtime
+    existing = store.get(include=["metadatas"]) or {}
+    old_by_doc: dict[str, list] = {}
+    old_mtime: dict[str, float] = {}
+    for _id, meta in zip(existing.get("ids", []) or [],
+                         existing.get("metadatas", []) or [], strict=False):
+        if meta.get("doc_id"):
+            old_by_doc.setdefault(meta["doc_id"], []).append(_id)
+            old_mtime[meta["doc_id"]] = meta.get("mtime", 0)
+
+    # 清理磁盘上已删除的文件（ghost chunks）
+    for doc_id, ids in old_by_doc.items():
+        if doc_id not in desired:
+            store.delete(ids)
+
+    # 新增 / 更新（未变更且切片数一致则跳过）
+    added_or_updated = 0
+    for doc_id, info in desired.items():
+        if (doc_id in old_by_doc
+                and abs(old_mtime.get(doc_id, 0.0) - info["mtime"]) < 1e-6
+                and len(old_by_doc[doc_id]) == len(info["ids"])):
+            continue
+        if doc_id in old_by_doc:
+            store.delete(old_by_doc[doc_id])
+        store.add_documents_with_ids(info["docs"], info["ids"])
+        added_or_updated += 1
+
     invalidate_bm25(config.COLLECTION_NAME)
-    logger.info("索引完成: %d 个切片", len(chunks))
-    return len(chunks)
+
+    # 登记表对账：全部活跃文档落账，失效行清理
+    for doc_id, info in desired.items():
+        registry.mark_indexed(doc_id, info["rel"], len(info["ids"]),
+                              info["size"], info["mtime"])
+    registry.prune(set(desired.keys()))
+
+    total = store.count()
+    logger.info("索引完成: %d 个文件 / %d 个切片（新增或更新 %d, 清理 %d）",
+                len(desired), total, added_or_updated,
+                sum(1 for doc_id in old_by_doc if doc_id not in desired))
+    return total
 
 
 _chain = None
