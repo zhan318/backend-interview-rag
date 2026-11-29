@@ -24,8 +24,13 @@ _USER_AGENT = (
 )
 
 
-def _fetch_json(url: str) -> dict | None:
-    """通用 GET 请求 + JSON 解析（同步）"""
+def _fetch_json(url: str) -> dict:
+    """通用 GET 请求 + JSON 解析（同步）。
+
+    失败抛 RuntimeError（携带可读原因）而不是返回 None——失败被吞成 None 会被
+    _format_output 伪装成「热榜暂时没数据，请稍后重试」，诱导 LLM 在 ReAct 循环里
+    反复重试烧光轮次。
+    """
     headers = {"User-Agent": _USER_AGENT}
     try:
         with httpx.Client(timeout=_TIMEOUT, follow_redirects=True) as client:
@@ -33,29 +38,23 @@ def _fetch_json(url: str) -> dict | None:
             resp.raise_for_status()
             return resp.json()
     except httpx.TimeoutException:
-        logger.warning("请求超时 %s", url)
+        raise RuntimeError("请求超时（网络不可达或被墙）") from None
     except httpx.HTTPStatusError as e:
-        logger.warning("请求返回 %s: %s", e.response.status_code, url)
-    except Exception as e:
-        logger.error("请求失败 %s: %s", url, e)
-    return None
+        raise RuntimeError(f"接口返回 HTTP {e.response.status_code}（可能限流或风控）") from None
 
 
-async def _fetch_json_async(url: str) -> dict | None:
-    """通用 GET 请求 + JSON 解析（异步）"""
+async def _fetch_json_async(url: str) -> dict:
+    """通用 GET 请求 + JSON 解析（异步）。失败语义与同步版一致：抛 RuntimeError。"""
     headers = {"User-Agent": _USER_AGENT}
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True) as client:
+        with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True) as client:
             resp = await client.get(url, headers=headers)
             resp.raise_for_status()
             return resp.json()
     except httpx.TimeoutException:
-        logger.warning("请求超时 %s", url)
+        raise RuntimeError("请求超时（网络不可达或被墙）") from None
     except httpx.HTTPStatusError as e:
-        logger.warning("请求返回 %s: %s", e.response.status_code, url)
-    except Exception as e:
-        logger.error("请求失败 %s: %s", url, e)
-    return None
+        raise RuntimeError(f"接口返回 HTTP {e.response.status_code}（可能限流或风控）") from None
 
 
 def _build_github_url() -> str:
@@ -132,7 +131,7 @@ _PLATFORM_CONFIG = {
 
 def _format_output(platform_name: str, items: list[dict]) -> str:
     if not items:
-        return f"{platform_name} 热榜暂时获取不到数据，请稍后重试"
+        return f"{platform_name} 热榜暂时没有数据"
 
     lines = [f"\U0001f525 {platform_name}热榜 TOP {len(items)}\n"]
     for i, item in enumerate(items, 1):
@@ -169,7 +168,7 @@ def get_hotlist(platform: str = "github") -> str:
         items = parser(data)
     except Exception as e:
         logger.error("获取 %s 热榜失败: %s", platform, e)
-        return f"获取 {platform_name} 热榜失败: {e}"
+        return f"获取 {platform_name} 热榜失败：{e}。请勿再重试本工具，请基于已有信息回答"
 
     return _format_output(platform_name, items)
 
@@ -195,6 +194,6 @@ async def get_hotlist_async(platform: str = "github") -> str:
         items = parser(data)
     except Exception as e:
         logger.error("获取 %s 热榜失败: %s", platform, e)
-        return f"获取 {platform_name} 热榜失败: {e}"
+        return f"获取 {platform_name} 热榜失败：{e}。请勿再重试本工具，请基于已有信息回答"
 
     return _format_output(platform_name, items)

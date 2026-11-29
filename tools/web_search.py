@@ -3,9 +3,12 @@
 提供同步（web_search）与异步（web_search_async）两个版本。
 """
 
+import asyncio
 import html as _html
 import os
 import re
+import threading
+import time
 import urllib.parse
 
 import httpx
@@ -23,6 +26,51 @@ _USER_AGENT = (
 )
 # 允许测试时用环境变量覆盖上游地址（性能测试 mock 用），默认走 DuckDuckGo
 _SEARCH_URL = os.getenv("WEB_SEARCH_URL", "https://html.duckduckgo.com/html/")
+
+# ── 进程级节流 ──
+# DDG 对同 IP 短时连续请求会返回 200 风控页（无结果结构）。ReAct 一轮里 LLM 常会
+# 连续调用本工具（实测一轮 4 连发全部触发风控），必须把请求拉开最小间隔。
+_MIN_INTERVAL = 2.0  # 两次搜索的最小间隔（秒）
+_next_allowed_ts = 0.0
+_slot_lock = threading.Lock()
+
+
+def _reserve_slot() -> float:
+    """预留下一个可请求时间槽，返回需等待的秒数（>=0）。锁内只做时间分配，睡眠在锁外。"""
+    global _next_allowed_ts
+    with _slot_lock:
+        now = time.monotonic()
+        start = max(now, _next_allowed_ts)
+        _next_allowed_ts = start + _MIN_INTERVAL
+        return start - now
+
+
+def _throttle_sync() -> None:
+    wait = _reserve_slot()
+    if wait > 0:
+        time.sleep(wait)
+
+
+async def _throttle_async() -> None:
+    wait = _reserve_slot()
+    if wait > 0:
+        await asyncio.sleep(wait)
+
+# 失败话术统一带「请勿再重试」：ReAct 循环里 LLM 看到「稍后重试/换个词试试」会反复
+# 调用同一工具，把 MAX_TOOL_ROUNDS 轮次全部烧光（实测表现为 5 次失败后道歉）
+_FAIL_NO_RETRY_TMPL = "{reason}。本次联网搜索不可用，请勿再重试本工具，请基于已有信息回答"
+
+
+def _empty_result_message(page: str) -> str:
+    """解析为 0 条时的分类话术：区分「服务异常页」与「真无结果」。
+
+    DDG 被墙或风控时仍可能返回 200，但页面里没有结果结构——若按「没有找到相关
+    结果」提示，LLM 会换关键词反复重试；必须明确告知本工具不可用并停止重试。
+    """
+    if 'class="result__a"' not in page:
+        return ("搜索服务返回了异常页面（可能被风控或网络受限），本次联网搜索不可用，"
+                "请勿再重试本工具，请基于已有信息回答")
+    return "没有找到相关结果，换个关键词试试"
 
 
 def _norm_args(query: str, num_results: int) -> tuple[str, int]:
@@ -63,6 +111,7 @@ def web_search(query: str, num_results: int = 5) -> str:
     if not query:
         return "请提供搜索关键词"
 
+    _throttle_sync()
     headers = {"User-Agent": _USER_AGENT}
     try:
         with httpx.Client(timeout=_TIMEOUT, follow_redirects=True) as client:
@@ -71,14 +120,14 @@ def web_search(query: str, num_results: int = 5) -> str:
             page = resp.text
     except httpx.TimeoutException:
         logger.warning("联网搜索超时: %s", query)
-        return "搜索超时，请稍后重试"
+        return _FAIL_NO_RETRY_TMPL.format(reason="搜索超时（网络不可达或服务被限制）")
     except Exception as e:
         logger.error("联网搜索失败: %s", e)
-        return "联网搜索失败：" + str(e)
+        return _FAIL_NO_RETRY_TMPL.format(reason="联网搜索失败：" + str(e))
 
     results = _parse_results(page, num_results)
     if not results:
-        return "没有找到相关结果，换个关键词试试"
+        return _empty_result_message(page)
     return _format_output(query, results)
 
 
@@ -97,15 +146,16 @@ async def web_search_async(query: str, num_results: int = 5) -> str:
     if not query:
         return "请提供搜索关键词"
 
+    await _throttle_async()
     page = await _fetch_page_async(query)
     if page == "__TIMEOUT__":
-        return "搜索超时，请稍后重试"
+        return _FAIL_NO_RETRY_TMPL.format(reason="搜索超时（网络不可达或服务被限制）")
     if page.startswith("__ERROR__:"):
-        return "联网搜索失败：" + page[len("__ERROR__:"):]
+        return _FAIL_NO_RETRY_TMPL.format(reason="联网搜索失败：" + page[len("__ERROR__:"):])
 
     results = _parse_results(page, num_results)
     if not results:
-        return "没有找到相关结果，换个关键词试试"
+        return _empty_result_message(page)
     return _format_output(query, results)
 
 
