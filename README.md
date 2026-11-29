@@ -19,6 +19,7 @@
 - **三种对话模式**：工作台 / 模拟面试 / 知识库问答
 - **智能会话标题**：首轮对话后异步生成 4–8 字标题，不阻塞响应
 - **深度思考开关**：按厂商协议传 `thinking` 参数，并联动放大 `max_tokens`
+- **消息反馈**：回答支持点赞 / 点踩（乐观更新，失败回滚），点踩样本可回流评测 golden set
 
 ### 📚 知识库（RAG）
 - **Obsidian 笔记库 RAG**：直连本地 vault 建立独立索引，与上传文档知识库互不串味
@@ -38,12 +39,13 @@
 - **模拟面试**：题库取自笔记库「疑难总结」，一题一答，答完点评并自动出下一题
 - **面试归档**：整场对话整理成记录写入 Obsidian，并汇总生成「薄弱点画像」
 - **MBTI 测试**：32 题加权计分，LLM 分析理想岗位适配度，结果存档支持历史对比
-- **数据看板**：笔记数 / 面试次数 / MBTI 次数 / 会话数
+- **数据看板**：笔记数 / 面试次数 / MBTI 次数 / 会话数 / Token 用量
 
 ### 🔐 账户与模型
 - **双登录通道**：本地账号（bcrypt + JWT）与 GitHub OAuth2.0
 - **用户级密钥**：每个用户可填写自己的 DeepSeek / GLM / Qwen Key，覆盖全局配置
 - **多模型切换**：前端按 provider + 具体型号切换，未配 Key 时自动回退兜底厂商
+- **Token 用量统计**：每轮对话落库 provider / model / prompt / completion tokens 与 LLM 调用次数（含流式），看板展示累计与今日消耗
 
 ### 🧩 工程
 - **装饰器工具注册**：`@registry.register()` 一行注册，自动从函数签名生成 JSON Schema
@@ -423,6 +425,7 @@ DEEPSEEK_API_KEY=sk-xxx
 |------|------|------|
 | POST | `/chat` | 非流式对话，body：`{ message, session_id, model_provider, mode, thinking, model }` |
 | POST | `/chat/stream` | 流式对话（SSE），返回 `data: {...}` 事件流 |
+| POST | `/chat/feedback` | 消息点赞 / 点踩，body：`{ session_id, message_id, rating }`，`rating` 取值 `up` \| `down` |
 
 `model_provider` 取值：`deepseek` | `glm` | `qwen`；`mode` 取值：`workspace` | `interview`。
 
