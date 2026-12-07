@@ -82,7 +82,13 @@ class WorkstationUser(HttpUser):
         if not token:
             token = _login(self.client, USERNAME, PASSWORD)
         self.token = token
-        self.session_id = os.getenv("SESSION_ID") or f"perf_{uuid.uuid4().hex[:8]}"
+        # 后端 /chat 校验会话归属：必须先创建真实会话，随机 session_id 一律 404
+        # （归属校验上线后压测基建曾因此整体失效，表现为全部 404「会话不存在」）
+        created = self.client.post("/user/sessions", headers={"Authorization": f"Bearer {token}"}, name="setup:create-session")
+        self.session_id = os.getenv("SESSION_ID") or (
+            created.json().get("session_id") if created.status_code == 200
+            else f"perf_{uuid.uuid4().hex[:8]}"
+        )
         self.headers = _auth_headers(token)
 
     def _chat(self, message: str):
@@ -154,7 +160,12 @@ class LongSessionUser(HttpUser):
         if not token:
             token = _login(self.client, USERNAME, PASSWORD)
         self.token = token
-        self.session_id = os.getenv("SESSION_ID") or f"perf_long_{uuid.uuid4().hex[:8]}"
+        # 同上：先创建真实会话（归属校验），随机 id 会 404
+        created = self.client.post("/user/sessions", headers={"Authorization": f"Bearer {token}"}, name="setup:create-session")
+        self.session_id = os.getenv("SESSION_ID") or (
+            created.json().get("session_id") if created.status_code == 200
+            else f"perf_long_{uuid.uuid4().hex[:8]}"
+        )
         self.headers = _auth_headers(token)
         self._turn_index = 0
 
